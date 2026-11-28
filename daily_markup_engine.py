@@ -6,6 +6,7 @@ from io import BytesIO
 import zipfile
 from datetime import datetime
 import pytz
+import traceback
 import sys
 
 # ---------------------------------------------------------
@@ -14,102 +15,194 @@ import sys
 ist = pytz.timezone('Asia/Kolkata')
 today_ist = datetime.now(ist)
 
-# Hardcoded for the Friday test
-date_str_udiff = '20261127'             # Format for FO UDiFF URL (YYYYMMDD)
-date_str_deliv = '27112026'             # Format for sec_bhavdata_full (DDMMYYYY)
+# Hardcoded for Friday Testing
+date_str_udiff = '20261127'
+date_str_deliv = '27112026'
 execution_date = '2026-11-27'
 
 DB_FILE = "master_delivery_qty_database.csv"
 SECTOR_FILE = "custom_sector_mapping.csv"
+excel_filename = f"FO_Markup_Qty_Report_{date_str_udiff}.xlsx"
+
+def write_error_excel(error_msg):
+    """Failsafe: Guarantees an Excel artifact is always generated for debugging."""
+    print(f"⚠️ Triggering Error Excel Output: {error_msg}")
+    df = pd.DataFrame({'PIPELINE_ERROR_LOG': [error_msg]})
+    error_filename = f"FO_Markup_ERROR_LOG_{date_str_udiff}.xlsx"
+    df.to_excel(error_filename, index=False)
+    sys.exit(0) # Exits cleanly so GitHub Upload Artifact still runs!
 
 def get_nse_headers():
     return {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+        'Accept': '*/*',
         'Accept-Language': 'en-US,en;q=0.9',
         'Referer': 'https://www.nseindia.com/'
     }
 
-def download_nse_files():
-    session = requests.Session()
-    session.get('https://www.nseindia.com', headers=get_nse_headers(), timeout=10)
-    
-    # 1. Fetch FO UDiFF (Open Interest)
-    print(f"📡 Fetching Derivatives (FO) UDiFF...")
-    fo_url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{date_str_udiff}_F_0000.csv.zip"
-    fo_res = session.get(fo_url, headers=get_nse_headers(), timeout=15)
-    
-    # 2. Fetch Full Bhavcopy & Security Deliverable Data (Delivery Qty & Volume)
-    print(f"📡 Fetching Full Bhavcopy Deliverable Data...")
-    deliv_url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{date_str_deliv}.csv"
-    deliv_res = session.get(deliv_url, headers=get_nse_headers(), timeout=15)
-    
-    if fo_res.status_code == 200 and deliv_res.status_code == 200:
+def run_daily_analysis():
+    try:
+        print(f"🚀 Starting Bulletproof Automation for {execution_date}...")
+        
+        # If the weekend switch was active, we force an Error Excel to tell you
+        # if today_ist.weekday() >= 5:
+        #     write_error_excel("Weekend Block Active: The NSE is closed.")
+        
+        # --- 1. Fetch Files ---
+        session = requests.Session()
+        try:
+            session.get('https://www.nseindia.com', headers=get_nse_headers(), timeout=10)
+        except Exception:
+            write_error_excel("Failed to ping NSE homepage. GitHub IP might be firewalled.")
+
+        fo_url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{date_str_udiff}_F_0000.csv.zip"
+        deliv_url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{date_str_deliv}.csv"
+
+        print("📡 Fetching FO UDiFF...")
+        fo_res = session.get(fo_url, headers=get_nse_headers(), timeout=15)
+        if fo_res.status_code != 200:
+            write_error_excel(f"FO UDiFF Download Failed. HTTP Status: {fo_res.status_code}")
+
+        print("📡 Fetching Delivery Data...")
+        deliv_res = session.get(deliv_url, headers=get_nse_headers(), timeout=15)
+        if deliv_res.status_code != 200:
+            write_error_excel(f"Delivery Data Download Failed. HTTP Status: {deliv_res.status_code}")
+
+        # --- 2. Extract Data ---
         with zipfile.ZipFile(BytesIO(fo_res.content)) as z:
             fo_df = pd.read_csv(z.open(z.namelist()[0]), low_memory=False)
-            
-        # The delivery file is a direct CSV, not a zip
-        deliv_df = pd.read_csv(BytesIO(deliv_res.content))
+        deliv_file_df = pd.read_csv(BytesIO(deliv_res.content))
+
+        fo_df.columns = fo_df.columns.str.strip()
+        deliv_file_df.columns = deliv_file_df.columns.str.strip()
+
+        # --- 3. Process Delivery Data ---
+        if 'SERIES' not in deliv_file_df.columns:
+             write_error_excel(f"Delivery CSV missing 'SERIES' column. Found: {deliv_file_df.columns.tolist()}")
+             
+        deliv_eq = deliv_file_df[deliv_file_df['SERIES'].str.strip() == 'EQ'].copy()
         
-        print("✅ Both files downloaded successfully!")
-        return fo_df, deliv_df
-    else:
-        print(f"❌ Failed. FO Status: {fo_res.status_code} | Deliv Status: {deliv_res.status_code}")
-        sys.exit(1)
+        if 'DELIV_QTY' not in deliv_eq.columns or 'TTL_TRD_QNTY' not in deliv_eq.columns:
+            write_error_excel(f"Delivery CSV missing qty cols. Found: {deliv_eq.columns.tolist()}")
+            
+        deliv_eq['DELIV_QTY'] = pd.to_numeric(deliv_eq['DELIV_QTY'], errors='coerce')
+        deliv_eq['Total_Volume_Today'] = pd.to_numeric(deliv_eq['TTL_TRD_QNTY'], errors='coerce')
+        
+        if 'FinInstrmTp' not in fo_df.columns or 'TckrSymb' not in fo_df.columns:
+             write_error_excel(f"FO CSV missing instrument cols. Found: {fo_df.columns.tolist()}")
 
-def get_col(df, possible_names):
-    cols = {c.upper().strip(): c for c in df.columns}
-    for name in possible_names:
-        if name.upper() in cols:
-            return cols[name.upper()]
-    return None
+        fo_flags = fo_df[fo_df['FinInstrmTp'] == 'STF']['TckrSymb'].unique()
+        deliv_today = deliv_eq[deliv_eq['SYMBOL'].isin(fo_flags)].copy()
 
-def run_daily_analysis():
-    print(f"🚀 Starting Automated Markup Analysis (+50% Threshold) for {execution_date}...")
-    
-    fo_df, deliv_file_df = download_nse_files()
-    fo_df.columns = fo_df.columns.str.strip()
-    deliv_file_df.columns = deliv_file_df.columns.str.strip()
-    
-    # --- 1. Process Volume & Delivery Data from sec_bhavdata_full ---
-    # Filter for EQ series
-    deliv_eq = deliv_file_df[deliv_file_df['SERIES'].str.strip() == 'EQ'].copy()
-    
-    deliv_col = get_col(deliv_eq, ['DELIV_QTY'])
-    vol_col = get_col(deliv_eq, ['TTL_TRD_QNTY', 'TRD_QTY'])
-    sym_col_cash = get_col(deliv_eq, ['SYMBOL'])
-    
-    deliv_eq.rename(columns={sym_col_cash: 'SYMBOL', deliv_col: 'DELIV_QTY', vol_col: 'Total_Volume_Today'}, inplace=True)
-    deliv_eq['DELIV_QTY'] = pd.to_numeric(deliv_eq['DELIV_QTY'], errors='coerce')
-    deliv_eq['Total_Volume_Today'] = pd.to_numeric(deliv_eq['Total_Volume_Today'], errors='coerce')
-    
-    # Identify F&O stocks
-    fo_sym_col = get_col(fo_df, ['TckrSymb', 'SYMBOL'])
-    fo_inst_col = get_col(fo_df, ['FinInstrmTp', 'INSTRUMENT'])
-    fo_flags = fo_df[fo_df[fo_inst_col] == 'STF'][fo_sym_col].unique()
-    
-    deliv_today = deliv_eq[deliv_eq['SYMBOL'].isin(fo_flags)].copy()
+        # --- 4. Database ---
+        if not os.path.exists(DB_FILE):
+            write_error_excel(f"CRITICAL: {DB_FILE} not found in the GitHub repo.")
 
-    # --- 2. Update Database & 20-DMA ---
-    if os.path.exists(DB_FILE):
         master_db = pd.read_csv(DB_FILE)
-    else:
-        print(f"❌ CRITICAL ERROR: {DB_FILE} not found.")
-        sys.exit(1)
+        historical_db = master_db[master_db['DATE'] < execution_date].sort_values(by=['SYMBOL', 'DATE'])
+        dma_20 = historical_db.groupby('SYMBOL').tail(20).groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
+        dma_20.rename(columns={'DELIV_QTY': 'Delivery_Qty_20_DMA'}, inplace=True)
 
-    historical_db = master_db[master_db['DATE'] < execution_date].sort_values(by=['SYMBOL', 'DATE'])
-    dma_20 = historical_db.groupby('SYMBOL').tail(20).groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
-    dma_20.rename(columns={'DELIV_QTY': 'Delivery_Qty_20_DMA'}, inplace=True)
+        new_delivery_records = deliv_today[['SYMBOL', 'DELIV_QTY']].copy()
+        new_delivery_records['DATE'] = execution_date
+        
+        master_db = master_db[master_db['DATE'] != execution_date] 
+        master_db = pd.concat([master_db, new_delivery_records], ignore_index=True)
+        master_db.to_csv(DB_FILE, index=False)
 
-    new_delivery_records = deliv_today[['SYMBOL', 'DELIV_QTY']].copy()
-    new_delivery_records['DATE'] = execution_date
-    
-    master_db = master_db[master_db['DATE'] != execution_date] 
-    master_db = pd.concat([master_db, new_delivery_records], ignore_index=True)
-    master_db.to_csv(DB_FILE, index=False)
-    print("💾 Updated Master Database saved locally for GitHub Action commit.")
+        # --- 5. F&O Data ---
+        stf_data = fo_df[fo_df['FinInstrmTp'] == 'STF'].copy()
+        
+        stf_data['OpnIntrst'] = pd.to_numeric(stf_data['OpnIntrst'], errors='coerce').fillna(0)
+        stf_data['PrvsClsgOpnIntrst'] = pd.to_numeric(stf_data['PrvsClsgOpnIntrst'], errors='coerce').fillna(0)
+        
+        oi_agg = stf_data.groupby('TckrSymb')[['PrvsClsgOpnIntrst', 'OpnIntrst']].sum().reset_index()
+        oi_agg.rename(columns={'PrvsClsgOpnIntrst': 'Agg_OI_Yesterday', 'OpnIntrst': 'Agg_OI_Today'}, inplace=True)
+        
+        oi_agg['OI_Change_Pct'] = ((oi_agg['Agg_OI_Today'] - oi_agg['Agg_OI_Yesterday']) / oi_agg['Agg_OI_Yesterday'].replace(0, np.nan)) * 100
+        oi_agg['OI_Action'] = np.where(oi_agg['OI_Change_Pct'] > 0, 'UP', 'DOWN')
 
-    # --- 3. Process F&O Data (Open Interest & Price) ---
-    stf_data = fo_df[fo_df[fo_inst_col] == 'STF'].copy()
-    
-    oi_col = get_col(stf_data, ['OpnIntrst', 'OPEN_INT'])
+        stf_data['XpryDt_Parsed'] = pd.to_datetime(stf_data['XpryDt'], format='mixed')
+        near_month_idx = stf_data.groupby('TckrSymb')['XpryDt_Parsed'].idxmin()
+        near_month_df = stf_data.loc[near_month_idx].copy()
+
+        near_month_df['Price_Change_Pct'] = ((near_month_df['ClsPric'] - near_month_df['PrvsClsgPric']) / near_month_df['PrvsClsgPric']) * 100
+        near_month_df['Price_Action'] = np.where(near_month_df['ClsPric'] > near_month_df['PrvsClsgPric'], 'UP', 'DOWN')
+
+        # --- 6. Merge & Export ---
+        merged_fo = pd.merge(near_month_df[['TckrSymb', 'PrvsClsgPric', 'ClsPric', 'Price_Change_Pct', 'Price_Action']], oi_agg, on='TckrSymb')
+        final_df = pd.merge(merged_fo, deliv_today[['SYMBOL', 'Total_Volume_Today', 'DELIV_QTY']], left_on='TckrSymb', right_on='SYMBOL', how='inner')
+        final_df = pd.merge(final_df, dma_20, on='SYMBOL', how='inner')
+
+        def apply_markup_logic(row):
+            p_pct = row['Price_Change_Pct']
+            o_pct = row['OI_Change_Pct']
+            p_act = row['Price_Action']
+            o_act = row['OI_Action']
+            d_qty_today = row['DELIV_QTY']
+            
+            conviction_threshold = row['Delivery_Qty_20_DMA'] * 1.50
+            
+            if abs(p_pct) < 1.0 and abs(o_pct) < 1.0:
+                return 'flat/no action'
+                
+            if p_act == 'UP' and o_act == 'UP':
+                return 'High-Conviction Long Buildup' if d_qty_today > conviction_threshold else 'Speculative Long Buildup'
+            elif p_act == 'DOWN' and o_act == 'UP':
+                return 'High-Conviction Short Buildup' if d_qty_today > conviction_threshold else 'Speculative Short Buildup'
+            elif p_act == 'UP' and o_act == 'DOWN':
+                return 'High-Conviction Short Covering' if d_qty_today > conviction_threshold else 'Routine Short Covering'
+            elif p_act == 'DOWN' and o_act == 'DOWN':
+                return 'High-Conviction Long Unwinding' if d_qty_today > conviction_threshold else 'Routine Long Unwinding'
+            return 'Consolidation'
+
+        final_df['Markup'] = final_df.apply(apply_markup_logic, axis=1)
+
+        try:
+            sectors_df = pd.read_csv(SECTOR_FILE)
+            sector_map = dict(zip(sectors_df['SYMBOL'].str.strip(), sectors_df['SECTOR'].str.strip()))
+        except Exception:
+            sector_map = {}
+            
+        final_df.rename(columns={
+            'PrvsClsgPric': 'Close_Yesterday', 'ClsPric': 'Close_Today', 'DELIV_QTY': 'Deliv_Qty_Today'
+        }, inplace=True)
+        
+        final_df['SYMBOL'] = final_df['SYMBOL'].astype(str).str.strip()
+        final_df['SECTOR'] = final_df['SYMBOL'].map(sector_map).fillna('MISCELLANEOUS')
+        
+        final_df['Price_Change_Pct'] = final_df['Price_Change_Pct'].round(2)
+        final_df['OI_Change_Pct'] = final_df['OI_Change_Pct'].round(2)
+        final_df['Delivery_Qty_20_DMA'] = final_df['Delivery_Qty_20_DMA'].round(0) 
+        
+        output_columns = [
+            'SYMBOL', 'SECTOR', 'Close_Yesterday', 'Close_Today', 'Price_Change_Pct',
+            'Agg_OI_Yesterday', 'Agg_OI_Today', 'OI_Change_Pct',
+            'Total_Volume_Today', 'Deliv_Qty_Today', 'Delivery_Qty_20_DMA', 'Markup'
+        ]
+        
+        final_output = final_df[output_columns].sort_values(by=['Markup', 'SYMBOL'])
+        
+        hc_categories = [
+            'High-Conviction Long Buildup', 'High-Conviction Short Buildup', 
+            'High-Conviction Short Covering', 'High-Conviction Long Unwinding'
+        ]
+        
+        final_output['Abs_Change'] = final_output['Price_Change_Pct'].abs()
+        summary_dfs = [final_output[final_output['Markup'] == cat].sort_values(by='Abs_Change', ascending=False).head(5) for cat in hc_categories if not final_output[final_output['Markup'] == cat].empty]
+        final_output.drop(columns=['Abs_Change'], inplace=True)
+        
+        summary_final = pd.concat(summary_dfs).drop(columns=['Abs_Change']) if summary_dfs else pd.DataFrame(columns=output_columns)
+            
+        with pd.ExcelWriter(excel_filename, engine='openpyxl') as writer:
+            final_output.to_excel(writer, sheet_name='Full Analysis', index=False)
+            summary_final.to_excel(writer, sheet_name='HC Summary', index=False)
+                
+        print(f"🎯 Analysis complete! Excel Workbook saved as: {excel_filename}")
+
+    except Exception as e:
+        error_trace = traceback.format_exc()
+        write_error_excel(f"FATAL PYTHON CRASH:\n{error_trace}")
+
+if __name__ == "__main__":
+    run_daily_analysis()
