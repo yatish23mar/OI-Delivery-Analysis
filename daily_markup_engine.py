@@ -30,7 +30,7 @@ def write_error_excel(error_msg):
     df = pd.DataFrame({'PIPELINE_ERROR_LOG': [error_msg]})
     error_filename = f"FO_Markup_ERROR_LOG_{date_str_udiff}.xlsx"
     df.to_excel(error_filename, index=False)
-    sys.exit(0) # Exits cleanly so GitHub Upload Artifact still runs!
+    sys.exit(0) 
 
 def get_nse_headers():
     return {
@@ -40,11 +40,18 @@ def get_nse_headers():
         'Referer': 'https://www.nseindia.com/'
     }
 
+def get_col(df, possible_names):
+    """Dynamically finds the correct column regardless of NSE naming tweaks."""
+    cols = {c.upper().strip(): c for c in df.columns}
+    for name in possible_names:
+        if name.upper() in cols:
+            return cols[name.upper()]
+    return None
+
 def run_daily_analysis():
     try:
         print(f"🚀 Starting Bulletproof Automation for {execution_date}...")
         
-        # If the weekend switch was active, we force an Error Excel to tell you
         # if today_ist.weekday() >= 5:
         #     write_error_excel("Weekend Block Active: The NSE is closed.")
         
@@ -77,24 +84,33 @@ def run_daily_analysis():
         deliv_file_df.columns = deliv_file_df.columns.str.strip()
 
         # --- 3. Process Delivery Data ---
-        if 'SERIES' not in deliv_file_df.columns:
+        series_col = get_col(deliv_file_df, ['SERIES'])
+        if not series_col:
              write_error_excel(f"Delivery CSV missing 'SERIES' column. Found: {deliv_file_df.columns.tolist()}")
              
-        deliv_eq = deliv_file_df[deliv_file_df['SERIES'].str.strip() == 'EQ'].copy()
+        deliv_eq = deliv_file_df[deliv_file_df[series_col].str.strip() == 'EQ'].copy()
         
-        if 'DELIV_QTY' not in deliv_eq.columns or 'TTL_TRD_QNTY' not in deliv_eq.columns:
+        deliv_col = get_col(deliv_eq, ['DELIV_QTY', 'DELIV_PER'])
+        vol_col = get_col(deliv_eq, ['TTL_TRD_QNTY', 'TRD_QTY'])
+        sym_col_cash = get_col(deliv_eq, ['SYMBOL'])
+        
+        if not deliv_col or not vol_col or not sym_col_cash:
             write_error_excel(f"Delivery CSV missing qty cols. Found: {deliv_eq.columns.tolist()}")
             
+        deliv_eq.rename(columns={sym_col_cash: 'SYMBOL', deliv_col: 'DELIV_QTY', vol_col: 'Total_Volume_Today'}, inplace=True)
         deliv_eq['DELIV_QTY'] = pd.to_numeric(deliv_eq['DELIV_QTY'], errors='coerce')
-        deliv_eq['Total_Volume_Today'] = pd.to_numeric(deliv_eq['TTL_TRD_QNTY'], errors='coerce')
+        deliv_eq['Total_Volume_Today'] = pd.to_numeric(deliv_eq['Total_Volume_Today'], errors='coerce')
         
-        if 'FinInstrmTp' not in fo_df.columns or 'TckrSymb' not in fo_df.columns:
+        fo_sym_col = get_col(fo_df, ['TckrSymb', 'SYMBOL'])
+        fo_inst_col = get_col(fo_df, ['FinInstrmTp', 'INSTRUMENT'])
+        
+        if not fo_inst_col or not fo_sym_col:
              write_error_excel(f"FO CSV missing instrument cols. Found: {fo_df.columns.tolist()}")
 
-        fo_flags = fo_df[fo_df['FinInstrmTp'] == 'STF']['TckrSymb'].unique()
+        fo_flags = fo_df[fo_df[fo_inst_col] == 'STF'][fo_sym_col].unique()
         deliv_today = deliv_eq[deliv_eq['SYMBOL'].isin(fo_flags)].copy()
 
-        # --- 4. Database ---
+        # --- 4. Database Memory ---
         if not os.path.exists(DB_FILE):
             write_error_excel(f"CRITICAL: {DB_FILE} not found in the GitHub repo.")
 
@@ -110,28 +126,37 @@ def run_daily_analysis():
         master_db = pd.concat([master_db, new_delivery_records], ignore_index=True)
         master_db.to_csv(DB_FILE, index=False)
 
-        # --- 5. F&O Data ---
-        stf_data = fo_df[fo_df['FinInstrmTp'] == 'STF'].copy()
+        # --- 5. F&O Data (FIXED DYNAMIC COLUMNS) ---
+        stf_data = fo_df[fo_df[fo_inst_col] == 'STF'].copy()
         
-        stf_data['OpnIntrst'] = pd.to_numeric(stf_data['OpnIntrst'], errors='coerce').fillna(0)
-        stf_data['PrvsClsgOpnIntrst'] = pd.to_numeric(stf_data['PrvsClsgOpnIntrst'], errors='coerce').fillna(0)
+        oi_col = get_col(stf_data, ['OpnIntrst', 'OPEN_INT'])
+        prev_oi_col = get_col(stf_data, ['PrvsClsgOpnIntrst', 'PrvsOpnIntrst'])
+        close_col = get_col(stf_data, ['ClsPric', 'CLOSE'])
+        prev_close_col = get_col(stf_data, ['PrvsClsgPric', 'PREV_CLOSE'])
+        expiry_col = get_col(stf_data, ['XpryDt', 'EXPIRY_DT'])
         
-        oi_agg = stf_data.groupby('TckrSymb')[['PrvsClsgOpnIntrst', 'OpnIntrst']].sum().reset_index()
-        oi_agg.rename(columns={'PrvsClsgOpnIntrst': 'Agg_OI_Yesterday', 'OpnIntrst': 'Agg_OI_Today'}, inplace=True)
+        if not prev_oi_col or not oi_col:
+            write_error_excel(f"FO CSV missing Open Interest columns. Found: {stf_data.columns.tolist()}")
+            
+        stf_data[oi_col] = pd.to_numeric(stf_data[oi_col], errors='coerce').fillna(0)
+        stf_data[prev_oi_col] = pd.to_numeric(stf_data[prev_oi_col], errors='coerce').fillna(0)
+        
+        oi_agg = stf_data.groupby(fo_sym_col)[[prev_oi_col, oi_col]].sum().reset_index()
+        oi_agg.rename(columns={prev_oi_col: 'Agg_OI_Yesterday', oi_col: 'Agg_OI_Today'}, inplace=True)
         
         oi_agg['OI_Change_Pct'] = ((oi_agg['Agg_OI_Today'] - oi_agg['Agg_OI_Yesterday']) / oi_agg['Agg_OI_Yesterday'].replace(0, np.nan)) * 100
         oi_agg['OI_Action'] = np.where(oi_agg['OI_Change_Pct'] > 0, 'UP', 'DOWN')
 
-        stf_data['XpryDt_Parsed'] = pd.to_datetime(stf_data['XpryDt'], format='mixed')
-        near_month_idx = stf_data.groupby('TckrSymb')['XpryDt_Parsed'].idxmin()
+        stf_data['XpryDt_Parsed'] = pd.to_datetime(stf_data[expiry_col], format='mixed')
+        near_month_idx = stf_data.groupby(fo_sym_col)['XpryDt_Parsed'].idxmin()
         near_month_df = stf_data.loc[near_month_idx].copy()
 
-        near_month_df['Price_Change_Pct'] = ((near_month_df['ClsPric'] - near_month_df['PrvsClsgPric']) / near_month_df['PrvsClsgPric']) * 100
-        near_month_df['Price_Action'] = np.where(near_month_df['ClsPric'] > near_month_df['PrvsClsgPric'], 'UP', 'DOWN')
+        near_month_df['Price_Change_Pct'] = ((near_month_df[close_col] - near_month_df[prev_close_col]) / near_month_df[prev_close_col]) * 100
+        near_month_df['Price_Action'] = np.where(near_month_df[close_col] > near_month_df[prev_close_col], 'UP', 'DOWN')
 
         # --- 6. Merge & Export ---
-        merged_fo = pd.merge(near_month_df[['TckrSymb', 'PrvsClsgPric', 'ClsPric', 'Price_Change_Pct', 'Price_Action']], oi_agg, on='TckrSymb')
-        final_df = pd.merge(merged_fo, deliv_today[['SYMBOL', 'Total_Volume_Today', 'DELIV_QTY']], left_on='TckrSymb', right_on='SYMBOL', how='inner')
+        merged_fo = pd.merge(near_month_df[[fo_sym_col, prev_close_col, close_col, 'Price_Change_Pct', 'Price_Action']], oi_agg, on=fo_sym_col)
+        final_df = pd.merge(merged_fo, deliv_today[['SYMBOL', 'Total_Volume_Today', 'DELIV_QTY']], left_on=fo_sym_col, right_on='SYMBOL', how='inner')
         final_df = pd.merge(final_df, dma_20, on='SYMBOL', how='inner')
 
         def apply_markup_logic(row):
@@ -165,7 +190,7 @@ def run_daily_analysis():
             sector_map = {}
             
         final_df.rename(columns={
-            'PrvsClsgPric': 'Close_Yesterday', 'ClsPric': 'Close_Today', 'DELIV_QTY': 'Deliv_Qty_Today'
+            prev_close_col: 'Close_Yesterday', close_col: 'Close_Today', 'DELIV_QTY': 'Deliv_Qty_Today'
         }, inplace=True)
         
         final_df['SYMBOL'] = final_df['SYMBOL'].astype(str).str.strip()
