@@ -6,6 +6,10 @@ on:
     - cron: '15 13 * * 1-5'
   workflow_dispatch: # Allows you to trigger it manually
 
+# THIS IS THE FIX: Granting the bot permission to save the database
+permissions:
+  contents: write
+
 jobs:
   run-analysis:
     runs-on: ubuntu-latest
