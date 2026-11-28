@@ -34,14 +34,13 @@ def write_error_excel(error_msg):
 
 def get_nse_headers():
     return {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Accept': '*/*',
         'Accept-Language': 'en-US,en;q=0.9',
         'Referer': 'https://www.nseindia.com/'
     }
 
 def get_col(df, possible_names):
-    """Dynamically finds the correct column regardless of NSE naming tweaks."""
     cols = {c.upper().strip(): c for c in df.columns}
     for name in possible_names:
         if name.upper() in cols:
@@ -52,25 +51,15 @@ def run_daily_analysis():
     try:
         print(f"🚀 Starting Bulletproof Automation for {execution_date}...")
         
-        # if today_ist.weekday() >= 5:
-        #     write_error_excel("Weekend Block Active: The NSE is closed.")
-        
         # --- 1. Fetch Files ---
         session = requests.Session()
-        try:
-            session.get('https://www.nseindia.com', headers=get_nse_headers(), timeout=10)
-        except Exception:
-            write_error_excel("Failed to ping NSE homepage. GitHub IP might be firewalled.")
-
         fo_url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{date_str_udiff}_F_0000.csv.zip"
         deliv_url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{date_str_deliv}.csv"
 
-        print("📡 Fetching FO UDiFF...")
         fo_res = session.get(fo_url, headers=get_nse_headers(), timeout=15)
         if fo_res.status_code != 200:
             write_error_excel(f"FO UDiFF Download Failed. HTTP Status: {fo_res.status_code}")
 
-        print("📡 Fetching Delivery Data...")
         deliv_res = session.get(deliv_url, headers=get_nse_headers(), timeout=15)
         if deliv_res.status_code != 200:
             write_error_excel(f"Delivery Data Download Failed. HTTP Status: {deliv_res.status_code}")
@@ -85,18 +74,12 @@ def run_daily_analysis():
 
         # --- 3. Process Delivery Data ---
         series_col = get_col(deliv_file_df, ['SERIES'])
-        if not series_col:
-             write_error_excel(f"Delivery CSV missing 'SERIES' column. Found: {deliv_file_df.columns.tolist()}")
-             
         deliv_eq = deliv_file_df[deliv_file_df[series_col].str.strip() == 'EQ'].copy()
         
         deliv_col = get_col(deliv_eq, ['DELIV_QTY', 'DELIV_PER'])
         vol_col = get_col(deliv_eq, ['TTL_TRD_QNTY', 'TRD_QTY'])
         sym_col_cash = get_col(deliv_eq, ['SYMBOL'])
         
-        if not deliv_col or not vol_col or not sym_col_cash:
-            write_error_excel(f"Delivery CSV missing qty cols. Found: {deliv_eq.columns.tolist()}")
-            
         deliv_eq.rename(columns={sym_col_cash: 'SYMBOL', deliv_col: 'DELIV_QTY', vol_col: 'Total_Volume_Today'}, inplace=True)
         deliv_eq['DELIV_QTY'] = pd.to_numeric(deliv_eq['DELIV_QTY'], errors='coerce')
         deliv_eq['Total_Volume_Today'] = pd.to_numeric(deliv_eq['Total_Volume_Today'], errors='coerce')
@@ -104,16 +87,10 @@ def run_daily_analysis():
         fo_sym_col = get_col(fo_df, ['TckrSymb', 'SYMBOL'])
         fo_inst_col = get_col(fo_df, ['FinInstrmTp', 'INSTRUMENT'])
         
-        if not fo_inst_col or not fo_sym_col:
-             write_error_excel(f"FO CSV missing instrument cols. Found: {fo_df.columns.tolist()}")
-
         fo_flags = fo_df[fo_df[fo_inst_col] == 'STF'][fo_sym_col].unique()
         deliv_today = deliv_eq[deliv_eq['SYMBOL'].isin(fo_flags)].copy()
 
         # --- 4. Database Memory ---
-        if not os.path.exists(DB_FILE):
-            write_error_excel(f"CRITICAL: {DB_FILE} not found in the GitHub repo.")
-
         master_db = pd.read_csv(DB_FILE)
         historical_db = master_db[master_db['DATE'] < execution_date].sort_values(by=['SYMBOL', 'DATE'])
         dma_20 = historical_db.groupby('SYMBOL').tail(20).groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
@@ -126,23 +103,26 @@ def run_daily_analysis():
         master_db = pd.concat([master_db, new_delivery_records], ignore_index=True)
         master_db.to_csv(DB_FILE, index=False)
 
-        # --- 5. F&O Data (FIXED DYNAMIC COLUMNS) ---
+        # --- 5. F&O Data (Reverse-Engineering the deleted OI Column) ---
         stf_data = fo_df[fo_df[fo_inst_col] == 'STF'].copy()
         
         oi_col = get_col(stf_data, ['OpnIntrst', 'OPEN_INT'])
-        prev_oi_col = get_col(stf_data, ['PrvsClsgOpnIntrst', 'PrvsOpnIntrst'])
+        chng_oi_col = get_col(stf_data, ['ChngInOpnIntrst'])
         close_col = get_col(stf_data, ['ClsPric', 'CLOSE'])
         prev_close_col = get_col(stf_data, ['PrvsClsgPric', 'PREV_CLOSE'])
         expiry_col = get_col(stf_data, ['XpryDt', 'EXPIRY_DT'])
         
-        if not prev_oi_col or not oi_col:
-            write_error_excel(f"FO CSV missing Open Interest columns. Found: {stf_data.columns.tolist()}")
+        if not oi_col or not chng_oi_col:
+            write_error_excel(f"FO CSV missing OI columns. Found: {stf_data.columns.tolist()}")
             
         stf_data[oi_col] = pd.to_numeric(stf_data[oi_col], errors='coerce').fillna(0)
-        stf_data[prev_oi_col] = pd.to_numeric(stf_data[prev_oi_col], errors='coerce').fillna(0)
+        stf_data[chng_oi_col] = pd.to_numeric(stf_data[chng_oi_col], errors='coerce').fillna(0)
         
-        oi_agg = stf_data.groupby(fo_sym_col)[[prev_oi_col, oi_col]].sum().reset_index()
-        oi_agg.rename(columns={prev_oi_col: 'Agg_OI_Yesterday', oi_col: 'Agg_OI_Today'}, inplace=True)
+        # We calculate Yesterday's OI manually here
+        stf_data['Agg_OI_Today'] = stf_data[oi_col]
+        stf_data['Agg_OI_Yesterday'] = stf_data[oi_col] - stf_data[chng_oi_col]
+        
+        oi_agg = stf_data.groupby(fo_sym_col)[['Agg_OI_Yesterday', 'Agg_OI_Today']].sum().reset_index()
         
         oi_agg['OI_Change_Pct'] = ((oi_agg['Agg_OI_Today'] - oi_agg['Agg_OI_Yesterday']) / oi_agg['Agg_OI_Yesterday'].replace(0, np.nan)) * 100
         oi_agg['OI_Action'] = np.where(oi_agg['OI_Change_Pct'] > 0, 'UP', 'DOWN')
