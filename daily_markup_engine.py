@@ -6,13 +6,16 @@ from io import BytesIO
 import zipfile
 from datetime import datetime
 import pytz
+import sys
 
 # ---------------------------------------------------------
-# SETUP & TIME
+# SETUP & TIME (PRODUCTION MODE)
 # ---------------------------------------------------------
 ist = pytz.timezone('Asia/Kolkata')
 today_ist = datetime.now(ist)
-date_str = today_ist.strftime('%d%m%Y')
+
+# The new 2026 UDiFF format requires YYYYMMDD
+date_str = today_ist.strftime('%Y%m%d') 
 execution_date = today_ist.strftime('%Y-%m-%d')
 
 DB_FILE = "master_delivery_qty_database.csv"
@@ -27,26 +30,40 @@ def get_nse_headers():
     }
 
 def download_udiff_bhavcopy():
+    # 1. Weekend Protection
+    if today_ist.weekday() >= 5: # 5 is Saturday, 6 is Sunday
+        print("🛑 It is the weekend. The NSE is closed. Shutting down script cleanly.")
+        sys.exit(0)
+
     print(f"📡 Fetching NSE UDiFF Bhavcopy for {date_str}...")
     
-    # Establish session to get NSE cookies
-    session = requests.Session()
-    session.get('https://www.nseindia.com', headers=get_nse_headers(), timeout=10)
-    
-    # Download the combined UDiFF zip file
-    url = f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_MAC_ALL_{date_str}.csv.zip"
-    response = session.get(url, headers=get_nse_headers(), timeout=15)
-    
-    if response.status_code == 200:
-        with zipfile.ZipFile(BytesIO(response.content)) as z:
-            csv_filename = z.namelist()[0]
-            with z.open(csv_filename) as f:
-                df = pd.read_csv(f, low_memory=False)
-        print("✅ Download successful!")
-        return df
-    else:
-        print(f"❌ Failed to download UDiFF. Status: {response.status_code}. NSE might not have uploaded it yet.")
-        return None
+    try:
+        session = requests.Session()
+        # Ping homepage to grab cookies (Timeout prevents infinite hangs)
+        session.get('https://www.nseindia.com', headers=get_nse_headers(), timeout=10)
+        
+        # 2. Updated 2026 UDiFF URL Format
+        url = f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{date_str}_F_0000.csv.zip"
+        
+        response = session.get(url, headers=get_nse_headers(), timeout=15)
+        
+        if response.status_code == 200:
+            with zipfile.ZipFile(BytesIO(response.content)) as z:
+                csv_filename = z.namelist()[0]
+                with z.open(csv_filename) as f:
+                    df = pd.read_csv(f, low_memory=False)
+            print("✅ Download successful!")
+            return df
+        else:
+            print(f"❌ Failed to download. Status: {response.status_code}. NSE may not have uploaded it yet.")
+            sys.exit(1)
+            
+    except requests.exceptions.Timeout:
+        print("❌ Connection Timed Out. The NSE firewall blocked the GitHub IP address.")
+        sys.exit(1)
+    except Exception as e:
+        print(f"❌ Unexpected Error: {e}")
+        sys.exit(1)
 
 def run_daily_analysis():
     print(f"🚀 Starting Automated Markup Analysis (+50% Threshold) for {execution_date}...")
@@ -59,7 +76,7 @@ def run_daily_analysis():
     market_data.columns = market_data.columns.str.strip()
     
     # Filter for Equity (EQ) and extract Delivery Qty
-    eq_data = market_data[market_data['Seri'] == 'EQ'].copy()
+    eq_data = market_data[market_data['SctySrs'] == 'EQ'].copy()
     eq_data.rename(columns={'TckrSymb': 'SYMBOL', 'DlvrdQty': 'DELIV_QTY', 'TradQty': 'Total_Volume_Today'}, inplace=True)
     eq_data['DELIV_QTY'] = pd.to_numeric(eq_data['DELIV_QTY'], errors='coerce')
     
@@ -72,26 +89,25 @@ def run_daily_analysis():
         master_db = pd.read_csv(DB_FILE)
     else:
         print(f"❌ CRITICAL ERROR: {DB_FILE} not found in the repository.")
-        return
+        sys.exit(1)
 
     # 3. Calculate 20-DMA (Quantity) & Update Database
     historical_db = master_db[master_db['DATE'] < execution_date].sort_values(by=['SYMBOL', 'DATE'])
     dma_20 = historical_db.groupby('SYMBOL').tail(20).groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
     dma_20.rename(columns={'DELIV_QTY': 'Delivery_Qty_20_DMA'}, inplace=True)
 
-    # Append today's quantities
+    # Append today's quantities (idempotent: prevents duplicate rows if run twice)
     new_delivery_records = deliv_today[['SYMBOL', 'DELIV_QTY']].copy()
     new_delivery_records['DATE'] = execution_date
     
     master_db = master_db[master_db['DATE'] != execution_date] 
     master_db = pd.concat([master_db, new_delivery_records], ignore_index=True)
     master_db.to_csv(DB_FILE, index=False)
-    print("💾 Updated Master Database saved locally.")
+    print("💾 Updated Master Database saved locally for GitHub Action commit.")
 
     # 4. Process F&O Open Interest and Price Data
     stf_data = market_data[market_data['FinInstrmTp'] == 'STF'].copy()
     
-    # Calculate Aggregate OI (Assuming current UDiFF has PrvsClsgOpnIntrst and OpnIntrst)
     stf_data['OpnIntrst'] = pd.to_numeric(stf_data['OpnIntrst'], errors='coerce').fillna(0)
     stf_data['PrvsClsgOpnIntrst'] = pd.to_numeric(stf_data['PrvsClsgOpnIntrst'], errors='coerce').fillna(0)
     
@@ -109,7 +125,7 @@ def run_daily_analysis():
     near_month_df['Price_Change_Pct'] = ((near_month_df['ClsPric'] - near_month_df['PrvsClsgPric']) / near_month_df['PrvsClsgPric']) * 100
     near_month_df['Price_Action'] = np.where(near_month_df['ClsPric'] > near_month_df['PrvsClsgPric'], 'UP', 'DOWN')
 
-    # Merge Everything
+    # Merge Market Data with Quantity DMA
     merged_fo = pd.merge(near_month_df[['TckrSymb', 'PrvsClsgPric', 'ClsPric', 'Price_Change_Pct', 'Price_Action']], oi_agg, on='TckrSymb')
     final_df = pd.merge(merged_fo, deliv_today[['SYMBOL', 'Total_Volume_Today', 'DELIV_QTY']], left_on='TckrSymb', right_on='SYMBOL', how='inner')
     final_df = pd.merge(final_df, dma_20, on='SYMBOL', how='inner')
@@ -166,8 +182,11 @@ def run_daily_analysis():
     
     final_output = final_df[output_columns].sort_values(by=['Markup', 'SYMBOL'])
     
-    # 7. Generate Excel Report
-    hc_categories = ['High-Conviction Long Buildup', 'High-Conviction Short Buildup', 'High-Conviction Short Covering', 'High-Conviction Long Unwinding']
+    # 7. Generate High-Conviction Summary Sheet
+    hc_categories = [
+        'High-Conviction Long Buildup', 'High-Conviction Short Buildup', 
+        'High-Conviction Short Covering', 'High-Conviction Long Unwinding'
+    ]
     
     final_output['Abs_Change'] = final_output['Price_Change_Pct'].abs()
     summary_dfs = [final_output[final_output['Markup'] == cat].sort_values(by='Abs_Change', ascending=False).head(5) for cat in hc_categories if not final_output[final_output['Markup'] == cat].empty]
