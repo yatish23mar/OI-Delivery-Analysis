@@ -105,7 +105,6 @@ def process_day_data(fo_df, deliv_file_df):
     fo_flags = fo_df[fo_df[fo_inst_col] == 'STF'][fo_sym_col].unique()
     deliv_today_fo = deliv_eq[deliv_eq['SYMBOL'].isin(fo_flags)].copy()
 
-    # F&O Logic (Reverse-Engineering the deleted OI Column)
     stf_data = fo_df[fo_df[fo_inst_col] == 'STF'].copy()
     
     oi_col = get_col(stf_data, ['OpnIntrst', 'OPEN_INT'])
@@ -131,7 +130,6 @@ def process_day_data(fo_df, deliv_file_df):
     day_merged = pd.merge(near_month_df[['SYMBOL', 'PREV_CLOSE', 'CLOSE']], oi_agg, on='SYMBOL')
     day_merged = pd.merge(day_merged, deliv_today_fo[['SYMBOL', 'Total_Volume_Today', 'DELIV_QTY']], on='SYMBOL', how='inner')
     
-    # Return F&O specific data for the markup, AND the entire Cash Market for the database
     return day_merged, deliv_eq
 
 def run_daily_analysis():
@@ -145,7 +143,7 @@ def run_daily_analysis():
         print("📡 Fetching Data for Today...")
         fo_df_today, deliv_df_today = fetch_nse_data(date_str_udiff, date_str_deliv, session)
         df_today, full_cash_today = process_day_data(fo_df_today, deliv_df_today)
-        df_today = df_today[df_today['SYMBOL'] != 'VEDL'] # Exclude Corporate Action
+        df_today = df_today[df_today['SYMBOL'] != 'VEDL']
 
         # --- 2. Fetch 5 Days Ago Data ---
         print(f"📡 Fetching Historical Data from {hist_date_obj.strftime('%Y-%m-%d')}...")
@@ -153,13 +151,25 @@ def run_daily_analysis():
         df_hist, _ = process_day_data(fo_df_hist, deliv_df_hist)
         df_hist = df_hist[df_hist['SYMBOL'] != 'VEDL']
 
-        # --- 3. Database Updates, Formatting & Deduplication ---
+        # --- 3. Database Updates, HEALING & Deduplication ---
         master_db = pd.read_csv(DB_FILE)
         
-        # Standardize ALL dates cleanly to YYYY-MM-DD
-        master_db['DATE'] = pd.to_datetime(master_db['DATE'], format='mixed').dt.strftime('%Y-%m-%d')
+        # [NEW TWEAK] Targeted one-time healing for the US-date swap
+        def heal_date(val):
+            val_str = str(val).strip()
+            if len(val_str) == 10 and val_str.count('-') == 2:
+                y, m, d = val_str.split('-')
+                # If the corrupted "day" is actually the valid month (Sept, Oct, Nov)
+                if len(y) == 4 and d in ['09', '10', '11']:
+                    return f"{y}-{d}-{m}"
+            return val_str
+            
+        master_db['DATE'] = master_db['DATE'].apply(heal_date)
         
-        # Calculate standard 20-DMA for 1D analysis (filtering out today if it exists)
+        # Safely standardize ALL dates to pure YYYY-MM-DD
+        master_db['DATE'] = pd.to_datetime(master_db['DATE']).dt.strftime('%Y-%m-%d')
+        
+        # Calculate standard 20-DMA for 1D analysis
         historical_db = master_db[master_db['DATE'] < execution_date].sort_values(by=['SYMBOL', 'DATE'])
         dma_20_1d = historical_db.groupby('SYMBOL').tail(20).groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
         dma_20_1d.rename(columns={'DELIV_QTY': 'Delivery_Qty_20_DMA_1D'}, inplace=True)
@@ -179,100 +189,4 @@ def run_daily_analysis():
         new_records = full_cash_today[['SYMBOL', 'DELIV_QTY']].copy()
         new_records['DATE'] = execution_date
         
-        master_db = pd.concat([master_db, new_records], ignore_index=True)
-        # Drops the duplicate 217-row block and safely keeps the 2700-row version
-        master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
-        master_db.to_csv(DB_FILE, index=False)
-
-        # --- 4. Merge & Calculate Action Metrics ---
-        # 1D Metrics
-        df_today['Price_Change_Pct_1D'] = ((df_today['CLOSE'] - df_today['PREV_CLOSE']) / df_today['PREV_CLOSE']) * 100
-        df_today['Price_Action_1D'] = np.where(df_today['CLOSE'] > df_today['PREV_CLOSE'], 'UP', 'DOWN')
-        df_today['OI_Change_Pct_1D'] = ((df_today['Agg_OI_Today'] - df_today['Agg_OI_Yesterday']) / df_today['Agg_OI_Yesterday'].replace(0, np.nan)) * 100
-        df_today['OI_Action_1D'] = np.where(df_today['OI_Change_Pct_1D'] > 0, 'UP', 'DOWN')
-
-        # 5D Metrics (Comparing Today vs Historical file)
-        df_hist_trimmed = df_hist[['SYMBOL', 'PREV_CLOSE', 'Agg_OI_Yesterday']].rename(columns={'PREV_CLOSE': 'Close_5D_ago', 'Agg_OI_Yesterday': 'OI_5D_ago'})
-        final_df = pd.merge(df_today, df_hist_trimmed, on='SYMBOL', how='inner')
-        final_df = pd.merge(final_df, dma_20_1d, on='SYMBOL', how='left')
-        final_df = pd.merge(final_df, avg_5d, on='SYMBOL', how='left')
-        final_df = pd.merge(final_df, avg_20d_prev, on='SYMBOL', how='left')
-
-        final_df['Price_Change_Pct_5D'] = ((final_df['CLOSE'] - final_df['Close_5D_ago']) / final_df['Close_5D_ago']) * 100
-        final_df['Price_Action_5D'] = np.where(final_df['Price_Change_Pct_5D'] > 0, 'UP', 'DOWN')
-        final_df['OI_Change_Pct_5D'] = ((final_df['Agg_OI_Today'] - final_df['OI_5D_ago']) / final_df['OI_5D_ago']) * 100
-        final_df['OI_Action_5D'] = np.where(final_df['OI_Change_Pct_5D'] > 0, 'UP', 'DOWN')
-
-        # --- 5. Markup Logics ---
-        def get_markup(p_pct, o_pct, p_act, o_act, deliv_val, conviction_threshold):
-            if pd.isna(p_pct) or pd.isna(o_pct): return 'Data Missing'
-            if abs(p_pct) < 1.0 and abs(o_pct) < 1.0: return 'flat/no action'
-            if p_act == 'UP' and o_act == 'UP':
-                return 'High-Conviction Long Buildup' if deliv_val > conviction_threshold else 'Speculative Long Buildup'
-            elif p_act == 'DOWN' and o_act == 'UP':
-                return 'High-Conviction Short Buildup' if deliv_val > conviction_threshold else 'Speculative Short Buildup'
-            elif p_act == 'UP' and o_act == 'DOWN':
-                return 'High-Conviction Short Covering' if deliv_val > conviction_threshold else 'Routine Short Covering'
-            elif p_act == 'DOWN' and o_act == 'DOWN':
-                return 'High-Conviction Long Unwinding' if deliv_val > conviction_threshold else 'Routine Long Unwinding'
-            return 'Consolidation'
-
-        final_df['Markup_1D'] = final_df.apply(lambda row: get_markup(
-            row['Price_Change_Pct_1D'], row['OI_Change_Pct_1D'], row['Price_Action_1D'], row['OI_Action_1D'], 
-            row['DELIV_QTY'], row['Delivery_Qty_20_DMA_1D'] * 1.50
-        ), axis=1)
-
-        final_df['Markup_5D'] = final_df.apply(lambda row: get_markup(
-            row['Price_Change_Pct_5D'], row['OI_Change_Pct_5D'], row['Price_Action_5D'], row['OI_Action_5D'], 
-            row['Avg_Deliv_5D'], row['Avg_Deliv_20D_prev'] * 1.50
-        ), axis=1)
-
-        # --- 6. Custom Sectors & Formatting ---
-        try:
-            sectors_df = pd.read_csv(SECTOR_FILE)
-            sector_map = dict(zip(sectors_df['SYMBOL'].str.strip(), sectors_df['SECTOR'].str.strip()))
-        except Exception:
-            sector_map = {}
-            
-        final_df['SECTOR'] = final_df['SYMBOL'].map(sector_map).fillna('MISCELLANEOUS')
-        
-        cols_to_round = ['Price_Change_Pct_1D', 'OI_Change_Pct_1D', 'Delivery_Qty_20_DMA_1D', 
-                         'Price_Change_Pct_5D', 'OI_Change_Pct_5D', 'Avg_Deliv_5D', 'Avg_Deliv_20D_prev']
-        for c in cols_to_round:
-            if c in final_df.columns:
-                final_df[c] = final_df[c].round(2)
-
-        # --- 7. Build DataFrames for the 4 Sheets ---
-        out_1D_cols = ['SYMBOL', 'SECTOR', 'PREV_CLOSE', 'CLOSE', 'Price_Change_Pct_1D', 'Agg_OI_Yesterday', 'Agg_OI_Today', 'OI_Change_Pct_1D', 'Total_Volume_Today', 'DELIV_QTY', 'Delivery_Qty_20_DMA_1D', 'Markup_1D']
-        out_5D_cols = ['SYMBOL', 'SECTOR', 'Close_5D_ago', 'CLOSE', 'Price_Change_Pct_5D', 'OI_5D_ago', 'Agg_OI_Today', 'OI_Change_Pct_5D', 'Avg_Deliv_5D', 'Avg_Deliv_20D_prev', 'Markup_5D']
-        
-        df_1D = final_df[out_1D_cols].rename(columns={'PREV_CLOSE': 'Close_Yesterday', 'CLOSE': 'Close_Today', 'DELIV_QTY': 'Deliv_Qty_Today'}).sort_values(by=['Markup_1D', 'SYMBOL'])
-        df_5D = final_df[out_5D_cols].rename(columns={'CLOSE': 'Close_Today'}).sort_values(by=['Markup_5D', 'SYMBOL'])
-        
-        hc_categories = ['High-Conviction Long Buildup', 'High-Conviction Short Buildup', 'High-Conviction Short Covering', 'High-Conviction Long Unwinding']
-        
-        df_1D['Abs_Change'] = df_1D['Price_Change_Pct_1D'].abs()
-        sum_1D = pd.concat([df_1D[df_1D['Markup_1D'] == cat].sort_values(by='Abs_Change', ascending=False).head(5) for cat in hc_categories if not df_1D[df_1D['Markup_1D'] == cat].empty]) if not df_1D.empty else pd.DataFrame()
-        if not sum_1D.empty: sum_1D.drop(columns=['Abs_Change'], inplace=True)
-        df_1D.drop(columns=['Abs_Change'], inplace=True, errors='ignore')
-
-        df_5D['Abs_Change'] = df_5D['Price_Change_Pct_5D'].abs()
-        sum_5D = pd.concat([df_5D[df_5D['Markup_5D'] == cat].sort_values(by='Abs_Change', ascending=False).head(5) for cat in hc_categories if not df_5D[df_5D['Markup_5D'] == cat].empty]) if not df_5D.empty else pd.DataFrame()
-        if not sum_5D.empty: sum_5D.drop(columns=['Abs_Change'], inplace=True)
-        df_5D.drop(columns=['Abs_Change'], inplace=True, errors='ignore')
-
-        # --- 8. Export to Excel ---
-        with pd.ExcelWriter(excel_filename, engine='openpyxl') as writer:
-            df_1D.to_excel(writer, sheet_name='1D Full Analysis', index=False)
-            sum_1D.to_excel(writer, sheet_name='1D HC Summary', index=False)
-            df_5D.to_excel(writer, sheet_name='5D Full Analysis', index=False)
-            sum_5D.to_excel(writer, sheet_name='5D HC Summary', index=False)
-                
-        print(f"🎯 Advanced 4-Sheet Analysis complete! Saved as: {excel_filename}")
-
-    except Exception as e:
-        error_trace = traceback.format_exc()
-        write_error_excel(f"FATAL PYTHON CRASH:\n{error_trace}")
-
-if __name__ == "__main__":
-    run_daily_analysis()
+        master_
