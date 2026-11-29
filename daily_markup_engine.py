@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 import pytz
 import traceback
 import sys
+import calendar
 
 # ---------------------------------------------------------
 # SETUP & TIME (TEST MODE FOR FRIDAY, NOV 27)
@@ -26,11 +27,9 @@ date_obj = datetime.strptime(execution_date, '%Y-%m-%d')
 # execution_date = today_ist.strftime('%Y-%m-%d')
 # date_obj = today_ist
 
-# Current Day Formats for URLs
 date_str_udiff = date_obj.strftime('%Y%m%d')
 date_str_deliv = date_obj.strftime('%d%m%Y')
 
-# Calculate exactly 5 Trading Days Ago (skipping weekends)
 def get_5_trading_days_ago(current_date):
     days_to_subtract = 5
     historical = current_date
@@ -39,6 +38,23 @@ def get_5_trading_days_ago(current_date):
         if historical.weekday() < 5: 
             days_to_subtract -= 1
     return historical
+
+def get_latest_expiry_target(current_date):
+    """Finds the last Tuesday of the most recently completed expiry cycle."""
+    c = calendar.Calendar(firstweekday=calendar.MONDAY)
+    monthcal = c.monthdatescalendar(current_date.year, current_date.month)
+    tuesdays = [d for w in monthcal for d in w if d.weekday() == calendar.TUESDAY and d.month == current_date.month]
+    last_tuesday = tuesdays[-1]
+    
+    if current_date.date() <= last_tuesday:
+        # We need the previous month's expiry
+        first_day = current_date.replace(day=1)
+        prev_month_day = first_day - timedelta(days=1)
+        monthcal = c.monthdatescalendar(prev_month_day.year, prev_month_day.month)
+        tuesdays = [d for w in monthcal for d in w if d.weekday() == calendar.TUESDAY and d.month == prev_month_day.month]
+        last_tuesday = tuesdays[-1]
+        
+    return datetime.combine(last_tuesday, datetime.min.time()).replace(tzinfo=ist)
 
 hist_date_obj = get_5_trading_days_ago(date_obj)
 hist_str_udiff = hist_date_obj.strftime('%Y%m%d')
@@ -87,6 +103,31 @@ def fetch_nse_data(udiff_date, deliv_date, session):
     deliv_df.columns = deliv_df.columns.str.strip()
     return fo_df, deliv_df
 
+def fetch_expiry_data(target_date_obj, session):
+    # Searches backwards from the calculated Tuesday to handle NSE holidays
+    for _ in range(7):
+        u_date = target_date_obj.strftime('%Y%m%d')
+        d_date = target_date_obj.strftime('%d%m%Y')
+        f_url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{u_date}_F_0000.csv.zip"
+        d_url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{d_date}.csv"
+        
+        ping = session.head(f_url, headers=get_nse_headers(), timeout=10)
+        if ping.status_code == 200:
+            fo_full = session.get(f_url, headers=get_nse_headers(), timeout=15)
+            deliv_full = session.get(d_url, headers=get_nse_headers(), timeout=15)
+            
+            with zipfile.ZipFile(BytesIO(fo_full.content)) as z:
+                fo_df = pd.read_csv(z.open(z.namelist()[0]), low_memory=False)
+            deliv_df = pd.read_csv(BytesIO(deliv_full.content))
+            
+            fo_df.columns = fo_df.columns.str.strip()
+            deliv_df.columns = deliv_df.columns.str.strip()
+            return target_date_obj, fo_df, deliv_df
+            
+        target_date_obj -= timedelta(days=1)
+        
+    write_error_excel("Failed to find expiry date files within 7-day window.")
+
 def process_day_data(fo_df, deliv_file_df):
     series_col = get_col(deliv_file_df, ['SERIES'])
     deliv_eq = deliv_file_df[deliv_file_df[series_col].str.strip() == 'EQ'].copy()
@@ -134,7 +175,7 @@ def process_day_data(fo_df, deliv_file_df):
 
 def run_daily_analysis():
     try:
-        print(f"🚀 Starting Advanced 4-Sheet Automation for {execution_date}...")
+        print(f"🚀 Starting Advanced 6-Sheet Automation for {execution_date}...")
         
         session = requests.Session()
         session.get('https://www.nseindia.com', headers=get_nse_headers(), timeout=10)
@@ -151,10 +192,36 @@ def run_daily_analysis():
         df_hist, _ = process_day_data(fo_df_hist, deliv_df_hist)
         df_hist = df_hist[df_hist['SYMBOL'] != 'VEDL']
 
-        # --- 3. Database Updates, HEALING & Deduplication ---
+        # --- 3. Fetch Expiry Date Data (Excluding Near Month) ---
+        target_expiry = get_latest_expiry_target(date_obj)
+        print(f"📡 Fetching Expiry Data (Target: {target_expiry.strftime('%Y-%m-%d')})...")
+        exp_date_obj, fo_df_exp, deliv_df_exp = fetch_expiry_data(target_expiry, session)
+        exp_date_str = exp_date_obj.strftime('%Y-%m-%d')
+        
+        series_col = get_col(deliv_df_exp, ['SERIES'])
+        deliv_eq_exp = deliv_df_exp[deliv_df_exp[series_col].str.strip() == 'EQ'].copy()
+        sym_col_cash = get_col(deliv_eq_exp, ['SYMBOL'])
+        close_col_cash = get_col(deliv_eq_exp, ['CLOSE_PRICE', 'CLOSE'])
+        price_exp_df = deliv_eq_exp[[sym_col_cash, close_col_cash]].rename(columns={sym_col_cash: 'SYMBOL', close_col_cash: 'Close_On_Expiry'})
+        
+        fo_inst_col = get_col(fo_df_exp, ['FinInstrmTp', 'INSTRUMENT'])
+        fo_sym_col = get_col(fo_df_exp, ['TckrSymb', 'SYMBOL'])
+        stf_exp = fo_df_exp[fo_df_exp[fo_inst_col] == 'STF'].copy()
+        expiry_col = get_col(stf_exp, ['XpryDt', 'EXPIRY_DT'])
+        oi_col = get_col(stf_exp, ['OpnIntrst', 'OPEN_INT'])
+        
+        stf_exp['XpryDt_Parsed'] = pd.to_datetime(stf_exp[expiry_col], format='mixed')
+        stf_exp[oi_col] = pd.to_numeric(stf_exp[oi_col], errors='coerce').fillna(0)
+        
+        # Exclude the near month (expiring series) and sum the rest for Rolled OI
+        near_month_series = stf_exp.groupby(fo_sym_col)['XpryDt_Parsed'].transform('min')
+        stf_next_months = stf_exp[stf_exp['XpryDt_Parsed'] > near_month_series]
+        oi_exp_df = stf_next_months.groupby(fo_sym_col)[oi_col].sum().reset_index()
+        oi_exp_df.rename(columns={fo_sym_col: 'SYMBOL', oi_col: 'Base_OI_On_Expiry'}, inplace=True)
+
+        # --- 4. Database Updates, Healing & Deduplication ---
         master_db = pd.read_csv(DB_FILE)
         
-        # Targeted one-time healing for the US-date swap
         def heal_date(val):
             val_str = str(val).strip()
             if len(val_str) == 10 and val_str.count('-') == 2:
@@ -164,54 +231,72 @@ def run_daily_analysis():
             return val_str
             
         master_db['DATE'] = master_db['DATE'].apply(heal_date)
-        
-        # Safely standardize ALL dates to pure YYYY-MM-DD
         master_db['DATE'] = pd.to_datetime(master_db['DATE']).dt.strftime('%Y-%m-%d')
         
-        # Calculate standard 20-DMA for 1D analysis
+        # Append today's FULL cash market records and aggressively deduplicate before computing averages
+        new_records = full_cash_today[['SYMBOL', 'DELIV_QTY']].copy()
+        new_records['DATE'] = execution_date
+        master_db = pd.concat([master_db, new_records], ignore_index=True)
+        master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
+        master_db.to_csv(DB_FILE, index=False)
+        
+        # Averages: 1D
         historical_db = master_db[master_db['DATE'] < execution_date].sort_values(by=['SYMBOL', 'DATE'])
         dma_20_1d = historical_db.groupby('SYMBOL').tail(20).groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
         dma_20_1d.rename(columns={'DELIV_QTY': 'Delivery_Qty_20_DMA_1D'}, inplace=True)
 
-        # Calculate 5-Day Delivery Average
+        # Averages: 5D
         deliv_5d_avg = historical_db.groupby('SYMBOL').tail(4) 
         deliv_5d_avg = pd.concat([deliv_5d_avg, df_today[['SYMBOL', 'DELIV_QTY']].assign(DATE=execution_date)])
         avg_5d = deliv_5d_avg.groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
         avg_5d.rename(columns={'DELIV_QTY': 'Avg_Deliv_5D'}, inplace=True)
 
-        # Calculate previous 20-DMA excluding the last 5 days
         historical_prev_20 = historical_db.groupby('SYMBOL').apply(lambda x: x.iloc[:-4].tail(20)).reset_index(drop=True)
         avg_20d_prev = historical_prev_20.groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
         avg_20d_prev.rename(columns={'DELIV_QTY': 'Avg_Deliv_20D_prev'}, inplace=True)
-
-        # Append today's FULL cash market records and aggressively deduplicate
-        new_records = full_cash_today[['SYMBOL', 'DELIV_QTY']].copy()
-        new_records['DATE'] = execution_date
         
-        master_db = pd.concat([master_db, new_records], ignore_index=True)
-        master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
-        master_db.to_csv(DB_FILE, index=False)
+        # Averages: Expiry
+        db_since_exp = master_db[(master_db['DATE'] > exp_date_str) & (master_db['DATE'] <= execution_date)]
+        avg_deliv_since_exp = db_since_exp.groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
+        avg_deliv_since_exp.rename(columns={'DELIV_QTY': 'Avg_Deliv_Since_Expiry'}, inplace=True)
+        
+        db_upto_exp = master_db[master_db['DATE'] <= exp_date_str].sort_values(by=['SYMBOL', 'DATE'])
+        avg_deliv_30d_exp = db_upto_exp.groupby('SYMBOL').tail(30).groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
+        avg_deliv_30d_exp.rename(columns={'DELIV_QTY': 'Avg_Deliv_30D_UpTo_Expiry'}, inplace=True)
 
-        # --- 4. Merge & Calculate Action Metrics ---
-        # 1D Metrics
-        df_today['Price_Change_Pct_1D'] = ((df_today['CLOSE'] - df_today['PREV_CLOSE']) / df_today['PREV_CLOSE']) * 100
-        df_today['Price_Action_1D'] = np.where(df_today['CLOSE'] > df_today['PREV_CLOSE'], 'UP', 'DOWN')
-        df_today['OI_Change_Pct_1D'] = ((df_today['Agg_OI_Today'] - df_today['Agg_OI_Yesterday']) / df_today['Agg_OI_Yesterday'].replace(0, np.nan)) * 100
-        df_today['OI_Action_1D'] = np.where(df_today['OI_Change_Pct_1D'] > 0, 'UP', 'DOWN')
-
-        # 5D Metrics
+        # --- 5. Merge Everything ---
         df_hist_trimmed = df_hist[['SYMBOL', 'PREV_CLOSE', 'Agg_OI_Yesterday']].rename(columns={'PREV_CLOSE': 'Close_5D_ago', 'Agg_OI_Yesterday': 'OI_5D_ago'})
+        
         final_df = pd.merge(df_today, df_hist_trimmed, on='SYMBOL', how='inner')
+        final_df = pd.merge(final_df, price_exp_df, on='SYMBOL', how='left')
+        final_df = pd.merge(final_df, oi_exp_df, on='SYMBOL', how='left')
+        
         final_df = pd.merge(final_df, dma_20_1d, on='SYMBOL', how='left')
         final_df = pd.merge(final_df, avg_5d, on='SYMBOL', how='left')
         final_df = pd.merge(final_df, avg_20d_prev, on='SYMBOL', how='left')
+        final_df = pd.merge(final_df, avg_deliv_since_exp, on='SYMBOL', how='left')
+        final_df = pd.merge(final_df, avg_deliv_30d_exp, on='SYMBOL', how='left')
 
+        # --- 6. Calculate Action Metrics ---
+        # 1D Metrics
+        final_df['Price_Change_Pct_1D'] = ((final_df['CLOSE'] - final_df['PREV_CLOSE']) / final_df['PREV_CLOSE']) * 100
+        final_df['Price_Action_1D'] = np.where(final_df['CLOSE'] > final_df['PREV_CLOSE'], 'UP', 'DOWN')
+        final_df['OI_Change_Pct_1D'] = ((final_df['Agg_OI_Today'] - final_df['Agg_OI_Yesterday']) / final_df['Agg_OI_Yesterday'].replace(0, np.nan)) * 100
+        final_df['OI_Action_1D'] = np.where(final_df['OI_Change_Pct_1D'] > 0, 'UP', 'DOWN')
+
+        # 5D Metrics
         final_df['Price_Change_Pct_5D'] = ((final_df['CLOSE'] - final_df['Close_5D_ago']) / final_df['Close_5D_ago']) * 100
         final_df['Price_Action_5D'] = np.where(final_df['Price_Change_Pct_5D'] > 0, 'UP', 'DOWN')
         final_df['OI_Change_Pct_5D'] = ((final_df['Agg_OI_Today'] - final_df['OI_5D_ago']) / final_df['OI_5D_ago']) * 100
         final_df['OI_Action_5D'] = np.where(final_df['OI_Change_Pct_5D'] > 0, 'UP', 'DOWN')
+        
+        # Expiry Metrics
+        final_df['Price_Change_Pct_Exp'] = ((final_df['CLOSE'] - final_df['Close_On_Expiry']) / final_df['Close_On_Expiry']) * 100
+        final_df['Price_Action_Exp'] = np.where(final_df['Price_Change_Pct_Exp'] > 0, 'UP', 'DOWN')
+        final_df['OI_Change_Pct_Exp'] = ((final_df['Agg_OI_Today'] - final_df['Base_OI_On_Expiry']) / final_df['Base_OI_On_Expiry'].replace(0, np.nan)) * 100
+        final_df['OI_Action_Exp'] = np.where(final_df['OI_Change_Pct_Exp'] > 0, 'UP', 'DOWN')
 
-        # --- 5. Markup Logics ---
+        # --- 7. Markup Logics ---
         def get_markup(p_pct, o_pct, p_act, o_act, deliv_val, conviction_threshold):
             if pd.isna(p_pct) or pd.isna(o_pct): return 'Data Missing'
             if abs(p_pct) < 1.0 and abs(o_pct) < 1.0: return 'flat/no action'
@@ -234,8 +319,13 @@ def run_daily_analysis():
             row['Price_Change_Pct_5D'], row['OI_Change_Pct_5D'], row['Price_Action_5D'], row['OI_Action_5D'], 
             row['Avg_Deliv_5D'], row['Avg_Deliv_20D_prev'] * 1.50
         ), axis=1)
+        
+        final_df['Markup_Exp'] = final_df.apply(lambda row: get_markup(
+            row['Price_Change_Pct_Exp'], row['OI_Change_Pct_Exp'], row['Price_Action_Exp'], row['OI_Action_Exp'], 
+            row['Avg_Deliv_Since_Expiry'], row['Avg_Deliv_30D_UpTo_Expiry'] * 1.50
+        ), axis=1)
 
-        # --- 6. Custom Sectors & Formatting ---
+        # --- 8. Custom Sectors & Formatting ---
         try:
             sectors_df = pd.read_csv(SECTOR_FILE)
             sector_map = dict(zip(sectors_df['SYMBOL'].str.strip(), sectors_df['SECTOR'].str.strip()))
@@ -245,38 +335,44 @@ def run_daily_analysis():
         final_df['SECTOR'] = final_df['SYMBOL'].map(sector_map).fillna('MISCELLANEOUS')
         
         cols_to_round = ['Price_Change_Pct_1D', 'OI_Change_Pct_1D', 'Delivery_Qty_20_DMA_1D', 
-                         'Price_Change_Pct_5D', 'OI_Change_Pct_5D', 'Avg_Deliv_5D', 'Avg_Deliv_20D_prev']
+                         'Price_Change_Pct_5D', 'OI_Change_Pct_5D', 'Avg_Deliv_5D', 'Avg_Deliv_20D_prev',
+                         'Price_Change_Pct_Exp', 'OI_Change_Pct_Exp', 'Avg_Deliv_Since_Expiry', 'Avg_Deliv_30D_UpTo_Expiry']
         for c in cols_to_round:
             if c in final_df.columns:
                 final_df[c] = final_df[c].round(2)
 
-        # --- 7. Build DataFrames for the 4 Sheets ---
+        # --- 9. Build DataFrames for the 6 Sheets ---
         out_1D_cols = ['SYMBOL', 'SECTOR', 'PREV_CLOSE', 'CLOSE', 'Price_Change_Pct_1D', 'Agg_OI_Yesterday', 'Agg_OI_Today', 'OI_Change_Pct_1D', 'Total_Volume_Today', 'DELIV_QTY', 'Delivery_Qty_20_DMA_1D', 'Markup_1D']
         out_5D_cols = ['SYMBOL', 'SECTOR', 'Close_5D_ago', 'CLOSE', 'Price_Change_Pct_5D', 'OI_5D_ago', 'Agg_OI_Today', 'OI_Change_Pct_5D', 'Avg_Deliv_5D', 'Avg_Deliv_20D_prev', 'Markup_5D']
+        out_Exp_cols = ['SYMBOL', 'SECTOR', 'Close_On_Expiry', 'CLOSE', 'Price_Change_Pct_Exp', 'Base_OI_On_Expiry', 'Agg_OI_Today', 'OI_Change_Pct_Exp', 'Avg_Deliv_Since_Expiry', 'Avg_Deliv_30D_UpTo_Expiry', 'Markup_Exp']
         
         df_1D = final_df[out_1D_cols].rename(columns={'PREV_CLOSE': 'Close_Yesterday', 'CLOSE': 'Close_Today', 'DELIV_QTY': 'Deliv_Qty_Today'}).sort_values(by=['Markup_1D', 'SYMBOL'])
         df_5D = final_df[out_5D_cols].rename(columns={'CLOSE': 'Close_Today'}).sort_values(by=['Markup_5D', 'SYMBOL'])
+        df_Exp = final_df[out_Exp_cols].rename(columns={'CLOSE': 'Close_Today'}).sort_values(by=['Markup_Exp', 'SYMBOL'])
         
         hc_categories = ['High-Conviction Long Buildup', 'High-Conviction Short Buildup', 'High-Conviction Short Covering', 'High-Conviction Long Unwinding']
         
-        df_1D['Abs_Change'] = df_1D['Price_Change_Pct_1D'].abs()
-        sum_1D = pd.concat([df_1D[df_1D['Markup_1D'] == cat].sort_values(by='Abs_Change', ascending=False).head(5) for cat in hc_categories if not df_1D[df_1D['Markup_1D'] == cat].empty]) if not df_1D.empty else pd.DataFrame()
-        if not sum_1D.empty: sum_1D.drop(columns=['Abs_Change'], inplace=True)
-        df_1D.drop(columns=['Abs_Change'], inplace=True, errors='ignore')
+        def build_summary(df, markup_col, pct_col):
+            df['Abs_Change'] = df[pct_col].abs()
+            sum_df = pd.concat([df[df[markup_col] == cat].sort_values(by='Abs_Change', ascending=False).head(5) for cat in hc_categories if not df[df[markup_col] == cat].empty]) if not df.empty else pd.DataFrame()
+            if not sum_df.empty: sum_df.drop(columns=['Abs_Change'], inplace=True)
+            df.drop(columns=['Abs_Change'], inplace=True, errors='ignore')
+            return sum_df
 
-        df_5D['Abs_Change'] = df_5D['Price_Change_Pct_5D'].abs()
-        sum_5D = pd.concat([df_5D[df_5D['Markup_5D'] == cat].sort_values(by='Abs_Change', ascending=False).head(5) for cat in hc_categories if not df_5D[df_5D['Markup_5D'] == cat].empty]) if not df_5D.empty else pd.DataFrame()
-        if not sum_5D.empty: sum_5D.drop(columns=['Abs_Change'], inplace=True)
-        df_5D.drop(columns=['Abs_Change'], inplace=True, errors='ignore')
+        sum_1D = build_summary(df_1D, 'Markup_1D', 'Price_Change_Pct_1D')
+        sum_5D = build_summary(df_5D, 'Markup_5D', 'Price_Change_Pct_5D')
+        sum_Exp = build_summary(df_Exp, 'Markup_Exp', 'Price_Change_Pct_Exp')
 
-        # --- 8. Export to Excel ---
+        # --- 10. Export to Excel ---
         with pd.ExcelWriter(excel_filename, engine='openpyxl') as writer:
             df_1D.to_excel(writer, sheet_name='1D Full Analysis', index=False)
             sum_1D.to_excel(writer, sheet_name='1D HC Summary', index=False)
             df_5D.to_excel(writer, sheet_name='5D Full Analysis', index=False)
             sum_5D.to_excel(writer, sheet_name='5D HC Summary', index=False)
+            df_Exp.to_excel(writer, sheet_name='Expiry Full Analysis', index=False)
+            sum_Exp.to_excel(writer, sheet_name='Expiry HC Summary', index=False)
                 
-        print(f"🎯 Advanced 4-Sheet Analysis complete! Saved as: {excel_filename}")
+        print(f"🎯 Advanced 6-Sheet Analysis complete! Saved as: {excel_filename}")
 
     except Exception as e:
         error_trace = traceback.format_exc()
