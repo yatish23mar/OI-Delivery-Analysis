@@ -11,25 +11,24 @@ import sys
 import calendar
 
 # ---------------------------------------------------------
-# SETUP & TIME (TEST MODE FOR FRIDAY, NOV 27)
+# SETUP & TIME (PRODUCTION MODE)
 # ---------------------------------------------------------
 ist = pytz.timezone('Asia/Kolkata')
 today_ist = datetime.now(ist)
 
-# --- TEST MODE DATES ---
-execution_date = '2026-11-27'
-date_obj = datetime.strptime(execution_date, '%Y-%m-%d')
+# Weekend safety switch: The NSE is closed on Saturday (5) and Sunday (6)
+if today_ist.weekday() >= 5:
+    print("🛑 Weekend safety switch active. The NSE is closed. Shutting down.")
+    sys.exit(0)
+    
+execution_date = today_ist.strftime('%Y-%m-%d')
+date_obj = today_ist
 
-# --- PRODUCTION MODE DATES (Uncomment for Monday) ---
-# if today_ist.weekday() >= 5:
-#     print("🛑 Weekend safety switch active. Shutting down.")
-#     sys.exit(0)
-# execution_date = today_ist.strftime('%Y-%m-%d')
-# date_obj = today_ist
-
+# Current Day Formats for URLs
 date_str_udiff = date_obj.strftime('%Y%m%d')
 date_str_deliv = date_obj.strftime('%d%m%Y')
 
+# Calculate exactly 5 Trading Days Ago (skipping weekends)
 def get_5_trading_days_ago(current_date):
     days_to_subtract = 5
     historical = current_date
