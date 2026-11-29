@@ -103,7 +103,7 @@ def process_day_data(fo_df, deliv_file_df):
     fo_inst_col = get_col(fo_df, ['FinInstrmTp', 'INSTRUMENT'])
     
     fo_flags = fo_df[fo_df[fo_inst_col] == 'STF'][fo_sym_col].unique()
-    deliv_today = deliv_eq[deliv_eq['SYMBOL'].isin(fo_flags)].copy()
+    deliv_today_fo = deliv_eq[deliv_eq['SYMBOL'].isin(fo_flags)].copy()
 
     # F&O Logic (Reverse-Engineering the deleted OI Column)
     stf_data = fo_df[fo_df[fo_inst_col] == 'STF'].copy()
@@ -129,8 +129,10 @@ def process_day_data(fo_df, deliv_file_df):
     near_month_df.rename(columns={fo_sym_col: 'SYMBOL', close_col: 'CLOSE', prev_close_col: 'PREV_CLOSE'}, inplace=True)
 
     day_merged = pd.merge(near_month_df[['SYMBOL', 'PREV_CLOSE', 'CLOSE']], oi_agg, on='SYMBOL')
-    day_merged = pd.merge(day_merged, deliv_today[['SYMBOL', 'Total_Volume_Today', 'DELIV_QTY']], on='SYMBOL', how='inner')
-    return day_merged
+    day_merged = pd.merge(day_merged, deliv_today_fo[['SYMBOL', 'Total_Volume_Today', 'DELIV_QTY']], on='SYMBOL', how='inner')
+    
+    # Return F&O specific data for the markup, AND the entire Cash Market for the database
+    return day_merged, deliv_eq
 
 def run_daily_analysis():
     try:
@@ -142,13 +144,13 @@ def run_daily_analysis():
         # --- 1. Fetch Today's Data ---
         print("📡 Fetching Data for Today...")
         fo_df_today, deliv_df_today = fetch_nse_data(date_str_udiff, date_str_deliv, session)
-        df_today = process_day_data(fo_df_today, deliv_df_today)
+        df_today, full_cash_today = process_day_data(fo_df_today, deliv_df_today)
         df_today = df_today[df_today['SYMBOL'] != 'VEDL'] # Exclude Corporate Action
 
         # --- 2. Fetch 5 Days Ago Data ---
         print(f"📡 Fetching Historical Data from {hist_date_obj.strftime('%Y-%m-%d')}...")
         fo_df_hist, deliv_df_hist = fetch_nse_data(hist_str_udiff, hist_str_deliv, session)
-        df_hist = process_day_data(fo_df_hist, deliv_df_hist)
+        df_hist, _ = process_day_data(fo_df_hist, deliv_df_hist)
         df_hist = df_hist[df_hist['SYMBOL'] != 'VEDL']
 
         # --- 3. Database Updates, Formatting & Deduplication ---
@@ -157,7 +159,7 @@ def run_daily_analysis():
         # Standardize ALL dates cleanly to YYYY-MM-DD
         master_db['DATE'] = pd.to_datetime(master_db['DATE'], format='mixed').dt.strftime('%Y-%m-%d')
         
-        # Calculate standard 20-DMA for 1D analysis
+        # Calculate standard 20-DMA for 1D analysis (filtering out today if it exists)
         historical_db = master_db[master_db['DATE'] < execution_date].sort_values(by=['SYMBOL', 'DATE'])
         dma_20_1d = historical_db.groupby('SYMBOL').tail(20).groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
         dma_20_1d.rename(columns={'DELIV_QTY': 'Delivery_Qty_20_DMA_1D'}, inplace=True)
@@ -173,12 +175,12 @@ def run_daily_analysis():
         avg_20d_prev = historical_prev_20.groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
         avg_20d_prev.rename(columns={'DELIV_QTY': 'Avg_Deliv_20D_prev'}, inplace=True)
 
-        # Append today's basic records and aggressively deduplicate
-        new_records = df_today[['SYMBOL', 'DELIV_QTY']].copy()
+        # Append today's FULL cash market records and aggressively deduplicate
+        new_records = full_cash_today[['SYMBOL', 'DELIV_QTY']].copy()
         new_records['DATE'] = execution_date
         
-        master_db = master_db[master_db['DATE'] != execution_date] 
         master_db = pd.concat([master_db, new_records], ignore_index=True)
+        # Drops the duplicate 217-row block and safely keeps the 2700-row version
         master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
         master_db.to_csv(DB_FILE, index=False)
 
