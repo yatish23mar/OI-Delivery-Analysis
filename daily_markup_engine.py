@@ -189,4 +189,25 @@ def run_daily_analysis():
         new_records = full_cash_today[['SYMBOL', 'DELIV_QTY']].copy()
         new_records['DATE'] = execution_date
         
-        master_
+        master_db = pd.concat([master_db, new_records], ignore_index=True)
+        master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
+        master_db.to_csv(DB_FILE, index=False)
+
+        # --- 4. Merge & Calculate Action Metrics ---
+        # 1D Metrics
+        df_today['Price_Change_Pct_1D'] = ((df_today['CLOSE'] - df_today['PREV_CLOSE']) / df_today['PREV_CLOSE']) * 100
+        df_today['Price_Action_1D'] = np.where(df_today['CLOSE'] > df_today['PREV_CLOSE'], 'UP', 'DOWN')
+        df_today['OI_Change_Pct_1D'] = ((df_today['Agg_OI_Today'] - df_today['Agg_OI_Yesterday']) / df_today['Agg_OI_Yesterday'].replace(0, np.nan)) * 100
+        df_today['OI_Action_1D'] = np.where(df_today['OI_Change_Pct_1D'] > 0, 'UP', 'DOWN')
+
+        # 5D Metrics
+        df_hist_trimmed = df_hist[['SYMBOL', 'PREV_CLOSE', 'Agg_OI_Yesterday']].rename(columns={'PREV_CLOSE': 'Close_5D_ago', 'Agg_OI_Yesterday': 'OI_5D_ago'})
+        final_df = pd.merge(df_today, df_hist_trimmed, on='SYMBOL', how='inner')
+        final_df = pd.merge(final_df, dma_20_1d, on='SYMBOL', how='left')
+        final_df = pd.merge(final_df, avg_5d, on='SYMBOL', how='left')
+        final_df = pd.merge(final_df, avg_20d_prev, on='SYMBOL', how='left')
+
+        final_df['Price_Change_Pct_5D'] = ((final_df['CLOSE'] - final_df['Close_5D_ago']) / final_df['Close_5D_ago']) * 100
+        final_df['Price_Action_5D'] = np.where(final_df['Price_Change_Pct_5D'] > 0, 'UP', 'DOWN')
+        final_df['OI_Change_Pct_5D'] = ((final_df['Agg_OI_Today'] - final_df['OI_5D_ago']) / final_df['OI_5D_ago']) * 100
+        final_df['OI_
