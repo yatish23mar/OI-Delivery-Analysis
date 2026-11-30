@@ -127,7 +127,7 @@ def fetch_expiry_data(target_date_obj, session):
         
     write_error_excel("Failed to find expiry date files within 7-day window.")
 
-def process_day_data(fo_df, deliv_file_df):
+def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None):
     series_col = get_col(deliv_file_df, ['SERIES'])
     deliv_eq = deliv_file_df[deliv_file_df[series_col].str.strip() == 'EQ'].copy()
     
@@ -153,24 +153,41 @@ def process_day_data(fo_df, deliv_file_df):
     prev_close_col = get_col(stf_data, ['PrvsClsgPric', 'PREV_CLOSE'])
     expiry_col = get_col(stf_data, ['XpryDt', 'EXPIRY_DT'])
     
+    stf_data['XpryDt_Parsed'] = pd.to_datetime(stf_data[expiry_col], format='mixed')
     stf_data[oi_col] = pd.to_numeric(stf_data[oi_col], errors='coerce').fillna(0)
     stf_data[chng_oi_col] = pd.to_numeric(stf_data[chng_oi_col], errors='coerce').fillna(0)
     
     stf_data['Agg_OI_Today'] = stf_data[oi_col]
     stf_data['Agg_OI_Yesterday'] = stf_data[oi_col] - stf_data[chng_oi_col]
     
-    oi_agg = stf_data.groupby(fo_sym_col)[['Agg_OI_Yesterday', 'Agg_OI_Today']].sum().reset_index()
-    oi_agg.rename(columns={fo_sym_col: 'SYMBOL'}, inplace=True)
-
-    stf_data['XpryDt_Parsed'] = pd.to_datetime(stf_data[expiry_col], format='mixed')
+    # Extract Price data from the near month BEFORE we potentially drop it for OI summation
     near_month_idx = stf_data.groupby(fo_sym_col)['XpryDt_Parsed'].idxmin()
     near_month_df = stf_data.loc[near_month_idx].copy()
     near_month_df.rename(columns={fo_sym_col: 'SYMBOL', close_col: 'CLOSE', prev_close_col: 'PREV_CLOSE'}, inplace=True)
+    
+    # Check if this file falls exactly on an expiry date
+    file_min_expiry = stf_data['XpryDt_Parsed'].min().date()
+    is_file_expiry_day = (file_min_expiry == file_date_obj.date())
+    
+    date_to_drop = None
+    if is_file_expiry_day:
+        date_to_drop = file_min_expiry
+    elif drop_expiry_date is not None:
+        date_to_drop = drop_expiry_date
+        
+    # Drop the expiring contracts ONLY from the OI calculation to prevent artificial "Long Unwinding" triggers
+    if date_to_drop is not None:
+        oi_calc_df = stf_data[stf_data['XpryDt_Parsed'].dt.date > date_to_drop]
+    else:
+        oi_calc_df = stf_data
+    
+    oi_agg = oi_calc_df.groupby(fo_sym_col)[['Agg_OI_Yesterday', 'Agg_OI_Today']].sum().reset_index()
+    oi_agg.rename(columns={fo_sym_col: 'SYMBOL'}, inplace=True)
 
     day_merged = pd.merge(near_month_df[['SYMBOL', 'PREV_CLOSE', 'CLOSE']], oi_agg, on='SYMBOL')
     day_merged = pd.merge(day_merged, deliv_today_fo[['SYMBOL', 'Total_Volume_Today', 'DELIV_QTY']], on='SYMBOL', how='inner')
     
-    return day_merged, deliv_eq
+    return day_merged, deliv_eq, date_to_drop
 
 def run_daily_analysis():
     try:
@@ -182,13 +199,15 @@ def run_daily_analysis():
         # --- 1. Fetch Today's Data ---
         print("📡 Fetching Data for Today...")
         fo_df_today, deliv_df_today = fetch_nse_data(date_str_udiff, date_str_deliv, session)
-        df_today, full_cash_today = process_day_data(fo_df_today, deliv_df_today)
+        df_today, full_cash_today, dropped_expiry_date = process_day_data(fo_df_today, deliv_df_today, date_obj)
         df_today = df_today[df_today['SYMBOL'] != 'VEDL']
 
         # --- 2. Fetch 5 Days Ago Data ---
         print(f"📡 Fetching Historical Data from {hist_date_obj.strftime('%Y-%m-%d')}...")
         fo_df_hist, deliv_df_hist = fetch_nse_data(hist_str_udiff, hist_str_deliv, session)
-        df_hist, _ = process_day_data(fo_df_hist, deliv_df_hist)
+        
+        # If Today was an expiry date, we must instruct the 5-days-ago file to drop that exact same expiry contract to keep the comparison perfectly apples-to-apples.
+        df_hist, _, _ = process_day_data(fo_df_hist, deliv_df_hist, hist_date_obj, drop_expiry_date=dropped_expiry_date)
         df_hist = df_hist[df_hist['SYMBOL'] != 'VEDL']
 
         # --- 3. Fetch Expiry Date Data (Excluding Near Month) ---
