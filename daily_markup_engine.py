@@ -281,7 +281,11 @@ def run_daily_analysis():
         avg_deliv_30d_exp.rename(columns={'DELIV_QTY': 'Avg_Deliv_30D_UpTo_Expiry'}, inplace=True)
 
         # --- 5. Merge Everything ---
-        df_hist_trimmed = df_hist[['SYMBOL', 'PREV_CLOSE', 'Agg_OI_Yesterday']].rename(columns={'PREV_CLOSE': 'Close_5D_ago', 'Agg_OI_Yesterday': 'OI_5D_ago'})
+        
+        # CORRECTED FIXED LOGIC: Extracts 'CLOSE' and 'Agg_OI_Today' from the exactly 5-days-ago file. 
+        df_hist_trimmed = df_hist[['SYMBOL', 'CLOSE', 'Agg_OI_Today']].rename(
+            columns={'CLOSE': 'Close_5D_ago', 'Agg_OI_Today': 'OI_5D_ago'}
+        )
         
         final_df = pd.merge(df_today, df_hist_trimmed, on='SYMBOL', how='inner')
         final_df = pd.merge(final_df, price_exp_df, on='SYMBOL', how='left')
