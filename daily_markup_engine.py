@@ -16,57 +16,18 @@ import calendar
 ist = pytz.timezone('Asia/Kolkata')
 today_ist = datetime.now(ist)
 
-# Weekend safety switch: The NSE is closed on Saturday (5) and Sunday (6)
+# Weekend safety switch
 if today_ist.weekday() >= 5:
     print("🛑 Weekend safety switch active. The NSE is closed. Shutting down.")
     sys.exit(0)
-    
-execution_date = today_ist.strftime('%Y-%m-%d')
-date_obj = today_ist
-
-# Current Day Formats for URLs
-date_str_udiff = date_obj.strftime('%Y%m%d')
-date_str_deliv = date_obj.strftime('%d%m%Y')
-
-# Calculate exactly 5 Trading Days Ago (skipping weekends)
-def get_5_trading_days_ago(current_date):
-    days_to_subtract = 5
-    historical = current_date
-    while days_to_subtract > 0:
-        historical -= timedelta(days=1)
-        if historical.weekday() < 5: 
-            days_to_subtract -= 1
-    return historical
-
-def get_latest_expiry_target(current_date):
-    """Finds the last Tuesday of the most recently completed expiry cycle."""
-    c = calendar.Calendar(firstweekday=calendar.MONDAY)
-    monthcal = c.monthdatescalendar(current_date.year, current_date.month)
-    tuesdays = [d for w in monthcal for d in w if d.weekday() == calendar.TUESDAY and d.month == current_date.month]
-    last_tuesday = tuesdays[-1]
-    
-    if current_date.date() <= last_tuesday:
-        # We need the previous month's expiry
-        first_day = current_date.replace(day=1)
-        prev_month_day = first_day - timedelta(days=1)
-        monthcal = c.monthdatescalendar(prev_month_day.year, prev_month_day.month)
-        tuesdays = [d for w in monthcal for d in w if d.weekday() == calendar.TUESDAY and d.month == prev_month_day.month]
-        last_tuesday = tuesdays[-1]
-        
-    return datetime.combine(last_tuesday, datetime.min.time()).replace(tzinfo=ist)
-
-hist_date_obj = get_5_trading_days_ago(date_obj)
-hist_str_udiff = hist_date_obj.strftime('%Y%m%d')
-hist_str_deliv = hist_date_obj.strftime('%d%m%Y')
 
 DB_FILE = "master_delivery_qty_database.csv"
 SECTOR_FILE = "custom_sector_mapping.csv"
-excel_filename = f"FO_Markup_Qty_Report_{date_str_udiff}.xlsx"
 
-def write_error_excel(error_msg):
+def write_error_excel(error_msg, date_str):
     print(f"⚠️ Triggering Error Excel Output: {error_msg}")
     df = pd.DataFrame({'PIPELINE_ERROR_LOG': [error_msg]})
-    df.to_excel(f"FO_Markup_ERROR_LOG_{date_str_udiff}.xlsx", index=False)
+    df.to_excel(f"FO_Markup_ERROR_LOG_{date_str}.xlsx", index=False)
     sys.exit(0) 
 
 def get_nse_headers():
@@ -77,41 +38,28 @@ def get_nse_headers():
         'Referer': 'https://www.nseindia.com/'
     }
 
-def get_col(df, possible_names):
-    cols = {c.upper().strip(): c for c in df.columns}
-    for name in possible_names:
-        if name.upper() in cols:
-            return cols[name.upper()]
-    return None
-
-def fetch_nse_data(udiff_date, deliv_date, session):
-    fo_url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{udiff_date}_F_0000.csv.zip"
-    deliv_url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{deliv_date}.csv"
-
-    fo_res = session.get(fo_url, headers=get_nse_headers(), timeout=15)
-    if fo_res.status_code != 200: write_error_excel(f"FO Download Failed for {udiff_date}. Status: {fo_res.status_code}")
-
-    deliv_res = session.get(deliv_url, headers=get_nse_headers(), timeout=15)
-    if deliv_res.status_code != 200: write_error_excel(f"Deliv Download Failed for {deliv_date}. Status: {deliv_res.status_code}")
-
-    with zipfile.ZipFile(BytesIO(fo_res.content)) as z:
-        fo_df = pd.read_csv(z.open(z.namelist()[0]), low_memory=False)
-    deliv_df = pd.read_csv(BytesIO(deliv_res.content))
-
-    fo_df.columns = fo_df.columns.str.strip()
-    deliv_df.columns = deliv_df.columns.str.strip()
-    return fo_df, deliv_df
-
-def fetch_expiry_data(target_date_obj, session):
-    # Searches backwards from the calculated Tuesday to handle NSE holidays
+def fetch_valid_trading_day(target_date_obj, session, fetch_label="Data"):
+    """
+    Pings the NSE server and steps backward up to 7 times (skipping weekends) 
+    until it finds a valid trading day where both files actually exist.
+    """
     for _ in range(7):
+        # Always skip weekends during the step-back
+        while target_date_obj.weekday() >= 5:
+            target_date_obj -= timedelta(days=1)
+            
         u_date = target_date_obj.strftime('%Y%m%d')
         d_date = target_date_obj.strftime('%d%m%Y')
+        
         f_url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{u_date}_F_0000.csv.zip"
         d_url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{d_date}.csv"
         
+        # Ping the server to check for holidays/404s
         ping = session.head(f_url, headers=get_nse_headers(), timeout=10)
+        
         if ping.status_code == 200:
+            print(f"📡 Found valid {fetch_label} trading day on NSE Server: {target_date_obj.strftime('%Y-%m-%d')}")
+            
             fo_full = session.get(f_url, headers=get_nse_headers(), timeout=15)
             deliv_full = session.get(d_url, headers=get_nse_headers(), timeout=15)
             
@@ -123,9 +71,33 @@ def fetch_expiry_data(target_date_obj, session):
             deliv_df.columns = deliv_df.columns.str.strip()
             return target_date_obj, fo_df, deliv_df
             
+        print(f"⚠️ NSE Holiday or Missing File detected on {target_date_obj.strftime('%Y-%m-%d')}. Stepping backward 1 day...")
         target_date_obj -= timedelta(days=1)
         
-    write_error_excel("Failed to find expiry date files within 7-day window.")
+    write_error_excel(f"Failed to find valid {fetch_label} files within 7-day window.", today_ist.strftime('%Y%m%d'))
+
+def get_latest_expiry_target(current_date):
+    """Finds the last Tuesday of the most recently completed expiry cycle."""
+    c = calendar.Calendar(firstweekday=calendar.MONDAY)
+    monthcal = c.monthdatescalendar(current_date.year, current_date.month)
+    tuesdays = [d for w in monthcal for d in w if d.weekday() == calendar.TUESDAY and d.month == current_date.month]
+    last_tuesday = tuesdays[-1]
+    
+    if current_date.date() <= last_tuesday:
+        first_day = current_date.replace(day=1)
+        prev_month_day = first_day - timedelta(days=1)
+        monthcal = c.monthdatescalendar(prev_month_day.year, prev_month_day.month)
+        tuesdays = [d for w in monthcal for d in w if d.weekday() == calendar.TUESDAY and d.month == prev_month_day.month]
+        last_tuesday = tuesdays[-1]
+        
+    return datetime.combine(last_tuesday, datetime.min.time()).replace(tzinfo=ist)
+
+def get_col(df, possible_names):
+    cols = {c.upper().strip(): c for c in df.columns}
+    for name in possible_names:
+        if name.upper() in cols:
+            return cols[name.upper()]
+    return None
 
 def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None):
     series_col = get_col(deliv_file_df, ['SERIES'])
@@ -165,7 +137,6 @@ def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None)
     near_month_df = stf_data.loc[near_month_idx].copy()
     near_month_df.rename(columns={fo_sym_col: 'SYMBOL', close_col: 'CLOSE', prev_close_col: 'PREV_CLOSE'}, inplace=True)
     
-    # Check if this file falls exactly on an expiry date
     file_min_expiry = stf_data['XpryDt_Parsed'].min().date()
     is_file_expiry_day = (file_min_expiry == file_date_obj.date())
     
@@ -175,7 +146,7 @@ def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None)
     elif drop_expiry_date is not None:
         date_to_drop = drop_expiry_date
         
-    # Drop the expiring contracts ONLY from the OI calculation to prevent artificial "Long Unwinding" triggers
+    # Drop the expiring contracts ONLY from the OI calculation
     if date_to_drop is not None:
         oi_calc_df = stf_data[stf_data['XpryDt_Parsed'].dt.date > date_to_drop]
     else:
@@ -191,29 +162,35 @@ def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None)
 
 def run_daily_analysis():
     try:
-        print(f"🚀 Starting Advanced 6-Sheet Automation for {execution_date}...")
+        print(f"🚀 Starting Holiday-Resilient Automation...")
         
         session = requests.Session()
         session.get('https://www.nseindia.com', headers=get_nse_headers(), timeout=10)
 
-        # --- 1. Fetch Today's Data ---
-        print("📡 Fetching Data for Today...")
-        fo_df_today, deliv_df_today = fetch_nse_data(date_str_udiff, date_str_deliv, session)
-        df_today, full_cash_today, dropped_expiry_date = process_day_data(fo_df_today, deliv_df_today, date_obj)
+        # --- 1. Fetch Today's Data (Holiday Resilient) ---
+        print("\n📡 Fetching 'Today' Data...")
+        actual_today_obj, fo_df_today, deliv_df_today = fetch_valid_trading_day(today_ist, session, "Today")
+        
+        # Lock the execution date to the ACTUALLY fetched date, protecting database integrity if run on a holiday
+        execution_date = actual_today_obj.strftime('%Y-%m-%d')
+        excel_filename = f"FO_Markup_Qty_Report_{actual_today_obj.strftime('%Y%m%d')}.xlsx"
+        
+        df_today, full_cash_today, dropped_expiry_date = process_day_data(fo_df_today, deliv_df_today, actual_today_obj)
         df_today = df_today[df_today['SYMBOL'] != 'VEDL']
 
-        # --- 2. Fetch 5 Days Ago Data ---
-        print(f"📡 Fetching Historical Data from {hist_date_obj.strftime('%Y-%m-%d')}...")
-        fo_df_hist, deliv_df_hist = fetch_nse_data(hist_str_udiff, hist_str_deliv, session)
+        # --- 2. Fetch 5 Days Ago Data (Holiday Resilient) ---
+        # Start looking exactly 5 days ago from the ACTUAL valid today date
+        target_5d_obj = actual_today_obj - timedelta(days=5)
+        print("\n📡 Fetching '5 Days Ago' Data...")
+        actual_5d_obj, fo_df_hist, deliv_df_hist = fetch_valid_trading_day(target_5d_obj, session, "5D Hist")
         
-        # If Today was an expiry date, we must instruct the 5-days-ago file to drop that exact same expiry contract to keep the comparison perfectly apples-to-apples.
-        df_hist, _, _ = process_day_data(fo_df_hist, deliv_df_hist, hist_date_obj, drop_expiry_date=dropped_expiry_date)
+        df_hist, _, _ = process_day_data(fo_df_hist, deliv_df_hist, actual_5d_obj, drop_expiry_date=dropped_expiry_date)
         df_hist = df_hist[df_hist['SYMBOL'] != 'VEDL']
 
-        # --- 3. Fetch Expiry Date Data (Excluding Near Month) ---
-        target_expiry = get_latest_expiry_target(date_obj)
-        print(f"📡 Fetching Expiry Data (Target: {target_expiry.strftime('%Y-%m-%d')})...")
-        exp_date_obj, fo_df_exp, deliv_df_exp = fetch_expiry_data(target_expiry, session)
+        # --- 3. Fetch Expiry Date Data (Holiday Resilient) ---
+        target_expiry = get_latest_expiry_target(actual_today_obj)
+        print("\n📡 Fetching Expiry Data...")
+        exp_date_obj, fo_df_exp, deliv_df_exp = fetch_valid_trading_day(target_expiry, session, "Expiry")
         exp_date_str = exp_date_obj.strftime('%Y-%m-%d')
         
         series_col = get_col(deliv_df_exp, ['SERIES'])
@@ -231,13 +208,12 @@ def run_daily_analysis():
         stf_exp['XpryDt_Parsed'] = pd.to_datetime(stf_exp[expiry_col], format='mixed')
         stf_exp[oi_col] = pd.to_numeric(stf_exp[oi_col], errors='coerce').fillna(0)
         
-        # Exclude the near month (expiring series) and sum the rest for Rolled OI
         near_month_series = stf_exp.groupby(fo_sym_col)['XpryDt_Parsed'].transform('min')
         stf_next_months = stf_exp[stf_exp['XpryDt_Parsed'] > near_month_series]
         oi_exp_df = stf_next_months.groupby(fo_sym_col)[oi_col].sum().reset_index()
         oi_exp_df.rename(columns={fo_sym_col: 'SYMBOL', oi_col: 'Base_OI_On_Expiry'}, inplace=True)
 
-        # --- 4. Database Updates, Healing & Deduplication ---
+        # --- 4. Database Updates & Deduplication ---
         master_db = pd.read_csv(DB_FILE)
         
         def heal_date(val):
@@ -251,19 +227,17 @@ def run_daily_analysis():
         master_db['DATE'] = master_db['DATE'].apply(heal_date)
         master_db['DATE'] = pd.to_datetime(master_db['DATE']).dt.strftime('%Y-%m-%d')
         
-        # Append today's FULL cash market records and aggressively deduplicate before computing averages
         new_records = full_cash_today[['SYMBOL', 'DELIV_QTY']].copy()
-        new_records['DATE'] = execution_date
+        new_records['DATE'] = execution_date  # Uses the auto-corrected resilient date
+        
         master_db = pd.concat([master_db, new_records], ignore_index=True)
         master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
         master_db.to_csv(DB_FILE, index=False)
         
-        # Averages: 1D
         historical_db = master_db[master_db['DATE'] < execution_date].sort_values(by=['SYMBOL', 'DATE'])
         dma_20_1d = historical_db.groupby('SYMBOL').tail(20).groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
         dma_20_1d.rename(columns={'DELIV_QTY': 'Delivery_Qty_20_DMA_1D'}, inplace=True)
 
-        # Averages: 5D
         deliv_5d_avg = historical_db.groupby('SYMBOL').tail(4) 
         deliv_5d_avg = pd.concat([deliv_5d_avg, df_today[['SYMBOL', 'DELIV_QTY']].assign(DATE=execution_date)])
         avg_5d = deliv_5d_avg.groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
@@ -273,7 +247,6 @@ def run_daily_analysis():
         avg_20d_prev = historical_prev_20.groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
         avg_20d_prev.rename(columns={'DELIV_QTY': 'Avg_Deliv_20D_prev'}, inplace=True)
         
-        # Averages: Expiry
         db_since_exp = master_db[(master_db['DATE'] > exp_date_str) & (master_db['DATE'] <= execution_date)]
         avg_deliv_since_exp = db_since_exp.groupby('SYMBOL')['DELIV_QTY'].mean().reset_index()
         avg_deliv_since_exp.rename(columns={'DELIV_QTY': 'Avg_Deliv_Since_Expiry'}, inplace=True)
@@ -296,19 +269,16 @@ def run_daily_analysis():
         final_df = pd.merge(final_df, avg_deliv_30d_exp, on='SYMBOL', how='left')
 
         # --- 6. Calculate Action Metrics ---
-        # 1D Metrics
         final_df['Price_Change_Pct_1D'] = ((final_df['CLOSE'] - final_df['PREV_CLOSE']) / final_df['PREV_CLOSE']) * 100
         final_df['Price_Action_1D'] = np.where(final_df['CLOSE'] > final_df['PREV_CLOSE'], 'UP', 'DOWN')
         final_df['OI_Change_Pct_1D'] = ((final_df['Agg_OI_Today'] - final_df['Agg_OI_Yesterday']) / final_df['Agg_OI_Yesterday'].replace(0, np.nan)) * 100
         final_df['OI_Action_1D'] = np.where(final_df['OI_Change_Pct_1D'] > 0, 'UP', 'DOWN')
 
-        # 5D Metrics
         final_df['Price_Change_Pct_5D'] = ((final_df['CLOSE'] - final_df['Close_5D_ago']) / final_df['Close_5D_ago']) * 100
         final_df['Price_Action_5D'] = np.where(final_df['Price_Change_Pct_5D'] > 0, 'UP', 'DOWN')
         final_df['OI_Change_Pct_5D'] = ((final_df['Agg_OI_Today'] - final_df['OI_5D_ago']) / final_df['OI_5D_ago']) * 100
         final_df['OI_Action_5D'] = np.where(final_df['OI_Change_Pct_5D'] > 0, 'UP', 'DOWN')
         
-        # Expiry Metrics
         final_df['Price_Change_Pct_Exp'] = ((final_df['CLOSE'] - final_df['Close_On_Expiry']) / final_df['Close_On_Expiry']) * 100
         final_df['Price_Action_Exp'] = np.where(final_df['Price_Change_Pct_Exp'] > 0, 'UP', 'DOWN')
         final_df['OI_Change_Pct_Exp'] = ((final_df['Agg_OI_Today'] - final_df['Base_OI_On_Expiry']) / final_df['Base_OI_On_Expiry'].replace(0, np.nan)) * 100
@@ -394,7 +364,7 @@ def run_daily_analysis():
 
     except Exception as e:
         error_trace = traceback.format_exc()
-        write_error_excel(f"FATAL PYTHON CRASH:\n{error_trace}")
+        write_error_excel(f"FATAL PYTHON CRASH:\n{error_trace}", today_ist.strftime('%Y%m%d'))
 
 if __name__ == "__main__":
     run_daily_analysis()
