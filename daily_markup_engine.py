@@ -76,6 +76,30 @@ def fetch_valid_trading_day(target_date_obj, session, fetch_label="Data"):
         
     write_error_excel(f"Failed to find valid {fetch_label} files within 7-day window.", today_ist.strftime('%Y%m%d'))
 
+def get_5_trading_days_ago(current_date_obj, session):
+    """
+    Steps backward day by day, pinging the NSE server. 
+    It only decrements the counter when it finds a 200 OK file,
+    ensuring it lands exactly 5 valid trading days ago regardless of holidays.
+    """
+    days_to_subtract = 5
+    historical_obj = current_date_obj
+    
+    while days_to_subtract > 0:
+        historical_obj -= timedelta(days=1)
+        
+        if historical_obj.weekday() >= 5:
+            continue
+            
+        u_date = historical_obj.strftime('%Y%m%d')
+        f_url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{u_date}_F_0000.csv.zip"
+        
+        ping = session.head(f_url, headers=get_nse_headers(), timeout=10)
+        if ping.status_code == 200:
+            days_to_subtract -= 1
+            
+    return historical_obj
+
 def get_latest_expiry_target(current_date):
     """Finds the last Tuesday of the most recently completed expiry cycle."""
     c = calendar.Calendar(firstweekday=calendar.MONDAY)
@@ -167,27 +191,28 @@ def run_daily_analysis():
         session = requests.Session()
         session.get('https://www.nseindia.com', headers=get_nse_headers(), timeout=10)
 
-        # --- 1. Fetch Today's Data (Holiday Resilient) ---
+        # --- 1. Fetch Today's Data ---
         print("\n📡 Fetching 'Today' Data...")
         actual_today_obj, fo_df_today, deliv_df_today = fetch_valid_trading_day(today_ist, session, "Today")
         
-        # Lock the execution date to the ACTUALLY fetched date, protecting database integrity if run on a holiday
+        # Lock the execution date to the ACTUALLY fetched date
         execution_date = actual_today_obj.strftime('%Y-%m-%d')
         excel_filename = f"FO_Markup_Qty_Report_{actual_today_obj.strftime('%Y%m%d')}.xlsx"
         
         df_today, full_cash_today, dropped_expiry_date = process_day_data(fo_df_today, deliv_df_today, actual_today_obj)
         df_today = df_today[df_today['SYMBOL'] != 'VEDL']
 
-        # --- 2. Fetch 5 Days Ago Data (Holiday Resilient) ---
-        # Start looking exactly 5 days ago from the ACTUAL valid today date
-        target_5d_obj = actual_today_obj - timedelta(days=5)
-        print("\n📡 Fetching '5 Days Ago' Data...")
+        # --- 2. Fetch 5 Days Ago Data ---
+        print("\n📡 Calculating exact 5 Trading Days Ago...")
+        target_5d_obj = get_5_trading_days_ago(actual_today_obj, session)
+        
+        print(f"📡 Fetching '5 Days Ago' Data (Target: {target_5d_obj.strftime('%Y-%m-%d')})...")
         actual_5d_obj, fo_df_hist, deliv_df_hist = fetch_valid_trading_day(target_5d_obj, session, "5D Hist")
         
         df_hist, _, _ = process_day_data(fo_df_hist, deliv_df_hist, actual_5d_obj, drop_expiry_date=dropped_expiry_date)
         df_hist = df_hist[df_hist['SYMBOL'] != 'VEDL']
 
-        # --- 3. Fetch Expiry Date Data (Holiday Resilient) ---
+        # --- 3. Fetch Expiry Date Data ---
         target_expiry = get_latest_expiry_target(actual_today_obj)
         print("\n📡 Fetching Expiry Data...")
         exp_date_obj, fo_df_exp, deliv_df_exp = fetch_valid_trading_day(target_expiry, session, "Expiry")
@@ -228,7 +253,7 @@ def run_daily_analysis():
         master_db['DATE'] = pd.to_datetime(master_db['DATE']).dt.strftime('%Y-%m-%d')
         
         new_records = full_cash_today[['SYMBOL', 'DELIV_QTY']].copy()
-        new_records['DATE'] = execution_date  # Uses the auto-corrected resilient date
+        new_records['DATE'] = execution_date 
         
         master_db = pd.concat([master_db, new_records], ignore_index=True)
         master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
