@@ -39,12 +39,7 @@ def get_nse_headers():
     }
 
 def fetch_valid_trading_day(target_date_obj, session, fetch_label="Data"):
-    """
-    Pings the NSE server and steps backward up to 7 times (skipping weekends) 
-    until it finds a valid trading day where both files actually exist.
-    """
     for _ in range(7):
-        # Always skip weekends during the step-back
         while target_date_obj.weekday() >= 5:
             target_date_obj -= timedelta(days=1)
             
@@ -54,7 +49,6 @@ def fetch_valid_trading_day(target_date_obj, session, fetch_label="Data"):
         f_url = f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{u_date}_F_0000.csv.zip"
         d_url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{d_date}.csv"
         
-        # Ping the server to check for holidays/404s
         ping = session.head(f_url, headers=get_nse_headers(), timeout=10)
         
         if ping.status_code == 200:
@@ -77,17 +71,11 @@ def fetch_valid_trading_day(target_date_obj, session, fetch_label="Data"):
     write_error_excel(f"Failed to find valid {fetch_label} files within 7-day window.", today_ist.strftime('%Y%m%d'))
 
 def get_5_trading_days_ago(current_date_obj, session):
-    """
-    Steps backward day by day, pinging the NSE server. 
-    It only decrements the counter when it finds a 200 OK file,
-    ensuring it lands exactly 5 valid trading days ago regardless of holidays.
-    """
     days_to_subtract = 5
     historical_obj = current_date_obj
     
     while days_to_subtract > 0:
         historical_obj -= timedelta(days=1)
-        
         if historical_obj.weekday() >= 5:
             continue
             
@@ -101,7 +89,6 @@ def get_5_trading_days_ago(current_date_obj, session):
     return historical_obj
 
 def get_latest_expiry_target(current_date):
-    """Finds the last Tuesday of the most recently completed expiry cycle."""
     c = calendar.Calendar(firstweekday=calendar.MONDAY)
     monthcal = c.monthdatescalendar(current_date.year, current_date.month)
     tuesdays = [d for w in monthcal for d in w if d.weekday() == calendar.TUESDAY and d.month == current_date.month]
@@ -130,8 +117,17 @@ def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None)
     deliv_col = get_col(deliv_eq, ['DELIV_QTY', 'DELIV_PER'])
     vol_col = get_col(deliv_eq, ['TTL_TRD_QNTY', 'TRD_QTY'])
     sym_col_cash = get_col(deliv_eq, ['SYMBOL'])
+    prev_close_cash_col = get_col(deliv_eq, ['PREV_CLOSE'])
+    close_cash_col = get_col(deliv_eq, ['CLOSE_PRICE', 'CLOSE'])
     
-    deliv_eq.rename(columns={sym_col_cash: 'SYMBOL', deliv_col: 'DELIV_QTY', vol_col: 'Total_Volume_Today'}, inplace=True)
+    deliv_eq.rename(columns={
+        sym_col_cash: 'SYMBOL', 
+        deliv_col: 'DELIV_QTY', 
+        vol_col: 'Total_Volume_Today',
+        prev_close_cash_col: 'PREV_CLOSE_CASH',
+        close_cash_col: 'CLOSE_CASH'
+    }, inplace=True)
+    
     deliv_eq['DELIV_QTY'] = pd.to_numeric(deliv_eq['DELIV_QTY'], errors='coerce')
     deliv_eq['Total_Volume_Today'] = pd.to_numeric(deliv_eq['Total_Volume_Today'], errors='coerce')
     
@@ -145,8 +141,7 @@ def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None)
     
     oi_col = get_col(stf_data, ['OpnIntrst', 'OPEN_INT'])
     chng_oi_col = get_col(stf_data, ['ChngInOpnIntrst'])
-    close_col = get_col(stf_data, ['ClsPric', 'CLOSE'])
-    prev_close_col = get_col(stf_data, ['PrvsClsgPric', 'PREV_CLOSE'])
+    und_col = get_col(stf_data, ['UndrlygPric', 'UNDERLYING_VALUE'])
     expiry_col = get_col(stf_data, ['XpryDt', 'EXPIRY_DT'])
     
     stf_data['XpryDt_Parsed'] = pd.to_datetime(stf_data[expiry_col], format='mixed')
@@ -156,10 +151,20 @@ def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None)
     stf_data['Agg_OI_Today'] = stf_data[oi_col]
     stf_data['Agg_OI_Yesterday'] = stf_data[oi_col] - stf_data[chng_oi_col]
     
-    # Extract Price data from the near month BEFORE we potentially drop it for OI summation
+    # -------------------------------------------------------------
+    # EXTRACT UNDERLYING PRICE DIRECTLY FROM F&O BHAVCOPY
+    # -------------------------------------------------------------
     near_month_idx = stf_data.groupby(fo_sym_col)['XpryDt_Parsed'].idxmin()
     near_month_df = stf_data.loc[near_month_idx].copy()
-    near_month_df.rename(columns={fo_sym_col: 'SYMBOL', close_col: 'CLOSE', prev_close_col: 'PREV_CLOSE'}, inplace=True)
+    near_month_df.rename(columns={fo_sym_col: 'SYMBOL', und_col: 'CLOSE'}, inplace=True)
+    near_month_df['CLOSE'] = pd.to_numeric(near_month_df['CLOSE'], errors='coerce')
+    
+    # Safety Check: If F&O file leaves underlying price blank or 0, fallback to Cash Market Close
+    cash_close_map = deliv_eq.set_index('SYMBOL')['CLOSE_CASH']
+    near_month_df['CLOSE'] = near_month_df.apply(
+        lambda row: cash_close_map.get(row['SYMBOL']) if pd.isna(row['CLOSE']) or row['CLOSE'] == 0 else row['CLOSE'], 
+        axis=1
+    )
     
     file_min_expiry = stf_data['XpryDt_Parsed'].min().date()
     is_file_expiry_day = (file_min_expiry == file_date_obj.date())
@@ -170,7 +175,6 @@ def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None)
     elif drop_expiry_date is not None:
         date_to_drop = drop_expiry_date
         
-    # Drop the expiring contracts ONLY from the OI calculation
     if date_to_drop is not None:
         oi_calc_df = stf_data[stf_data['XpryDt_Parsed'].dt.date > date_to_drop]
     else:
@@ -179,7 +183,11 @@ def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None)
     oi_agg = oi_calc_df.groupby(fo_sym_col)[['Agg_OI_Yesterday', 'Agg_OI_Today']].sum().reset_index()
     oi_agg.rename(columns={fo_sym_col: 'SYMBOL'}, inplace=True)
 
-    day_merged = pd.merge(near_month_df[['SYMBOL', 'PREV_CLOSE', 'CLOSE']], oi_agg, on='SYMBOL')
+    # Pull PREV_CLOSE from Cash Market because F&O file only has previous futures close
+    day_merged = pd.merge(near_month_df[['SYMBOL', 'CLOSE']], deliv_eq[['SYMBOL', 'PREV_CLOSE_CASH']], on='SYMBOL', how='left')
+    day_merged.rename(columns={'PREV_CLOSE_CASH': 'PREV_CLOSE'}, inplace=True)
+    
+    day_merged = pd.merge(day_merged, oi_agg, on='SYMBOL')
     day_merged = pd.merge(day_merged, deliv_today_fo[['SYMBOL', 'Total_Volume_Today', 'DELIV_QTY']], on='SYMBOL', how='inner')
     
     return day_merged, deliv_eq, date_to_drop
@@ -195,7 +203,6 @@ def run_daily_analysis():
         print("\n📡 Fetching 'Today' Data...")
         actual_today_obj, fo_df_today, deliv_df_today = fetch_valid_trading_day(today_ist, session, "Today")
         
-        # Lock the execution date to the ACTUALLY fetched date
         execution_date = actual_today_obj.strftime('%Y-%m-%d')
         excel_filename = f"FO_Markup_Qty_Report_{actual_today_obj.strftime('%Y%m%d')}.xlsx"
         
@@ -218,15 +225,30 @@ def run_daily_analysis():
         exp_date_obj, fo_df_exp, deliv_df_exp = fetch_valid_trading_day(target_expiry, session, "Expiry")
         exp_date_str = exp_date_obj.strftime('%Y-%m-%d')
         
-        series_col = get_col(deliv_df_exp, ['SERIES'])
-        deliv_eq_exp = deliv_df_exp[deliv_df_exp[series_col].str.strip() == 'EQ'].copy()
-        sym_col_cash = get_col(deliv_eq_exp, ['SYMBOL'])
-        close_col_cash = get_col(deliv_eq_exp, ['CLOSE_PRICE', 'CLOSE'])
-        price_exp_df = deliv_eq_exp[[sym_col_cash, close_col_cash]].rename(columns={sym_col_cash: 'SYMBOL', close_col_cash: 'Close_On_Expiry'})
-        
         fo_inst_col = get_col(fo_df_exp, ['FinInstrmTp', 'INSTRUMENT'])
         fo_sym_col = get_col(fo_df_exp, ['TckrSymb', 'SYMBOL'])
         stf_exp = fo_df_exp[fo_df_exp[fo_inst_col] == 'STF'].copy()
+        
+        # -------------------------------------------------------------
+        # EXTRACT UNDERLYING PRICE DIRECTLY FROM EXPIRY F&O BHAVCOPY
+        # -------------------------------------------------------------
+        und_col_exp = get_col(stf_exp, ['UndrlygPric', 'UNDERLYING_VALUE'])
+        price_exp_df = stf_exp.drop_duplicates(subset=[fo_sym_col])[[fo_sym_col, und_col_exp]].copy()
+        price_exp_df.rename(columns={fo_sym_col: 'SYMBOL', und_col_exp: 'Close_On_Expiry'}, inplace=True)
+        
+        # Safety Check: Fallback to Cash Market Close if underlying is missing in Expiry F&O file
+        series_col_exp = get_col(deliv_df_exp, ['SERIES'])
+        deliv_eq_exp = deliv_df_exp[deliv_df_exp[series_col_exp].str.strip() == 'EQ']
+        sym_col_cash_exp = get_col(deliv_eq_exp, ['SYMBOL'])
+        close_cash_col_exp = get_col(deliv_eq_exp, ['CLOSE_PRICE', 'CLOSE'])
+        
+        cash_exp_map = deliv_eq_exp.set_index(sym_col_cash_exp)[close_cash_col_exp]
+        price_exp_df['Close_On_Expiry'] = pd.to_numeric(price_exp_df['Close_On_Expiry'], errors='coerce')
+        price_exp_df['Close_On_Expiry'] = price_exp_df.apply(
+            lambda row: cash_exp_map.get(row['SYMBOL']) if pd.isna(row['Close_On_Expiry']) or row['Close_On_Expiry'] == 0 else row['Close_On_Expiry'], 
+            axis=1
+        )
+        
         expiry_col = get_col(stf_exp, ['XpryDt', 'EXPIRY_DT'])
         oi_col = get_col(stf_exp, ['OpnIntrst', 'OPEN_INT'])
         
@@ -281,8 +303,6 @@ def run_daily_analysis():
         avg_deliv_30d_exp.rename(columns={'DELIV_QTY': 'Avg_Deliv_30D_UpTo_Expiry'}, inplace=True)
 
         # --- 5. Merge Everything ---
-        
-        # CORRECTED FIXED LOGIC: Extracts 'CLOSE' and 'Agg_OI_Today' from the exactly 5-days-ago file. 
         df_hist_trimmed = df_hist[['SYMBOL', 'CLOSE', 'Agg_OI_Today']].rename(
             columns={'CLOSE': 'Close_5D_ago', 'Agg_OI_Today': 'OI_5D_ago'}
         )
