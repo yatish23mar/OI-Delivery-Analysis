@@ -58,63 +58,78 @@ def heal_date(val):
 # ---------------------------------------------------------
 def backfill_missing_delivery_data(session, target_end_date_obj):
     """
-    Reads the master database, finds the last recorded date, and backfills 
-    any missing trading days up to target_end_date_obj.
+    Reads the master database and aggressively scans the last 30 days for ANY missing 
+    trading dates (gaps in the middle of the database), then pings the server to fill them.
     """
     try:
+        if not os.path.exists(DB_FILE):
+            print("⚠️ No existing database found. Backfill will skip until first run completes.")
+            return
+
         master_db = pd.read_csv(DB_FILE)
         master_db['DATE'] = master_db['DATE'].apply(heal_date)
         master_db['DATE'] = pd.to_datetime(master_db['DATE'])
         
-        last_recorded_date = master_db['DATE'].max().replace(tzinfo=ist)
+        # Create a set of existing dates for instant lookup
+        existing_dates = set(master_db['DATE'].dt.strftime('%Y-%m-%d'))
+        
         target_end_date = target_end_date_obj.replace(hour=0, minute=0, second=0, microsecond=0)
         
-        current_fill_date = last_recorded_date + timedelta(days=1)
-        new_data_frames = []
+        # Aggressively scan the last 30 days for any missing weekdays
+        lookback_start = target_end_date - timedelta(days=30)
+        current_check = lookback_start
         
-        if current_fill_date < target_end_date:
-            print(f"🔄 Database Gap Detected: Backfilling from {current_fill_date.strftime('%Y-%m-%d')} to {(target_end_date - timedelta(days=1)).strftime('%Y-%m-%d')}...")
+        new_data_frames = []
+        missing_detected = False
+        
+        while current_check < target_end_date:
+            date_str = current_check.strftime('%Y-%m-%d')
             
-            while current_fill_date < target_end_date:
-                # Skip weekends
-                if current_fill_date.weekday() >= 5:
-                    current_fill_date += timedelta(days=1)
-                    continue
-                    
-                d_date = current_fill_date.strftime('%d%m%Y')
+            # If it's a weekday and it's NOT in our database
+            if current_check.weekday() < 5 and date_str not in existing_dates:
+                missing_detected = True
+                
+                d_date = current_check.strftime('%d%m%Y')
                 d_url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{d_date}.csv"
                 
+                # Ping to see if it was a valid trading day (not a holiday)
                 ping = session.head(d_url, headers=get_nse_headers(), timeout=10)
                 if ping.status_code == 200:
-                    print(f"  + Fetching missing delivery file for {current_fill_date.strftime('%Y-%m-%d')}")
+                    print(f"  + Fetching missing delivery file for {date_str}...")
                     res = session.get(d_url, headers=get_nse_headers(), timeout=15)
                     deliv_df = pd.read_csv(BytesIO(res.content))
                     deliv_df.columns = deliv_df.columns.str.strip()
                     
                     series_col = get_col(deliv_df, ['SERIES'])
-                    deliv_eq = deliv_df[deliv_df[series_col].str.strip() == 'EQ'].copy()
+                    if series_col:
+                        deliv_eq = deliv_df[deliv_df[series_col].str.strip() == 'EQ'].copy()
+                        
+                        sym_col = get_col(deliv_eq, ['SYMBOL'])
+                        qty_col = get_col(deliv_eq, ['DELIV_QTY', 'DELIV_PER'])
+                        
+                        extracted_df = deliv_eq[[sym_col, qty_col]].rename(columns={sym_col: 'SYMBOL', qty_col: 'DELIV_QTY'})
+                        extracted_df['DELIV_QTY'] = pd.to_numeric(extracted_df['DELIV_QTY'], errors='coerce')
+                        extracted_df['DATE'] = date_str
+                        
+                        new_data_frames.append(extracted_df)
                     
-                    sym_col = get_col(deliv_eq, ['SYMBOL'])
-                    qty_col = get_col(deliv_eq, ['DELIV_QTY', 'DELIV_PER'])
-                    
-                    extracted_df = deliv_eq[[sym_col, qty_col]].rename(columns={sym_col: 'SYMBOL', qty_col: 'DELIV_QTY'})
-                    extracted_df['DELIV_QTY'] = pd.to_numeric(extracted_df['DELIV_QTY'], errors='coerce')
-                    extracted_df['DATE'] = current_fill_date.strftime('%Y-%m-%d')
-                    
-                    new_data_frames.append(extracted_df)
-                
-                current_fill_date += timedelta(days=1)
-                
+            current_check += timedelta(days=1)
+            
+        if missing_detected:
             if new_data_frames:
-                # Format original DB back to string for consistency before concat
                 master_db['DATE'] = master_db['DATE'].dt.strftime('%Y-%m-%d')
                 master_db = pd.concat([master_db] + new_data_frames, ignore_index=True)
+                
+                # Re-sort to guarantee moving averages are calculated perfectly in order
+                master_db = master_db.sort_values(by=['SYMBOL', 'DATE'])
                 master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
                 master_db.to_csv(DB_FILE, index=False)
-                print("✅ Database Backfill Complete.")
+                print("✅ Database Internal Gap Fill Complete.")
             else:
-                print("✅ No valid trading days found in the gap (Likely holidays).")
-                
+                print("✅ Scanned for gaps. Missing weekdays were official NSE holidays.")
+        else:
+            print("✅ Database is fully continuous for the last 30 days. No gaps detected.")
+            
     except Exception as e:
         print(f"⚠️ Gap Fill Warning: {e}. Proceeding with existing DB.")
 
@@ -330,14 +345,18 @@ def run_daily_analysis():
         oi_exp_df.rename(columns={fo_sym_col: 'SYMBOL', oi_col: 'Base_OI_On_Expiry'}, inplace=True)
 
         # --- 4. Database Updates & Deduplication ---
-        master_db = pd.read_csv(DB_FILE)
-        master_db['DATE'] = master_db['DATE'].apply(heal_date)
-        master_db['DATE'] = pd.to_datetime(master_db['DATE']).dt.strftime('%Y-%m-%d')
-        
+        if os.path.exists(DB_FILE):
+            master_db = pd.read_csv(DB_FILE)
+            master_db['DATE'] = master_db['DATE'].apply(heal_date)
+            master_db['DATE'] = pd.to_datetime(master_db['DATE']).dt.strftime('%Y-%m-%d')
+        else:
+            master_db = pd.DataFrame(columns=['SYMBOL', 'DELIV_QTY', 'DATE'])
+            
         new_records = full_cash_today[['SYMBOL', 'DELIV_QTY']].copy()
         new_records['DATE'] = execution_date 
         
         master_db = pd.concat([master_db, new_records], ignore_index=True)
+        master_db = master_db.sort_values(by=['SYMBOL', 'DATE'])
         master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
         master_db.to_csv(DB_FILE, index=False)
         
