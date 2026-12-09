@@ -16,7 +16,6 @@ import calendar
 ist = pytz.timezone('Asia/Kolkata')
 today_ist = datetime.now(ist)
 
-# Weekend safety switch
 if today_ist.weekday() >= 5:
     print("🛑 Weekend safety switch active. The NSE is closed. Shutting down.")
     sys.exit(0)
@@ -45,37 +44,40 @@ def get_col(df, possible_names):
             return cols[name.upper()]
     return None
 
-def heal_date(val):
-    val_str = str(val).strip()
-    if len(val_str) == 10 and val_str.count('-') == 2:
-        y, m, d = val_str.split('-')
-        if len(y) == 4 and d in ['09', '10', '11']:
-            return f"{y}-{d}-{m}"
-    return val_str
-
 # ---------------------------------------------------------
-# DATABASE GAP FILLER
+# DATABASE GAP FILLER & SANITIZER
 # ---------------------------------------------------------
-def backfill_missing_delivery_data(session, target_end_date_obj):
+def sanitize_and_backfill_database(session, target_end_date_obj):
     """
-    Reads the master database and aggressively scans the last 30 days for ANY missing 
-    trading dates (gaps in the middle of the database), then pings the server to fill them.
+    1. Permanently sanitizes the database by fixing rogue dates.
+    2. Scans the last 30 days and patches any missing trading days.
     """
     try:
         if not os.path.exists(DB_FILE):
-            print("⚠️ No existing database found. Backfill will skip until first run completes.")
+            print("⚠️ No existing database found. Skipping backfill.")
             return
 
         master_db = pd.read_csv(DB_FILE)
-        master_db['DATE'] = master_db['DATE'].apply(heal_date)
-        master_db['DATE'] = pd.to_datetime(master_db['DATE'])
         
-        # Create a set of existing dates for instant lookup
+        # --- 1. THE PERMANENT SANITIZER ---
+        # Automatically scrub the corrupted dates from the old heal_date bug
+        corrections = {
+            '2026-09-11': '2026-11-09',
+            '2026-10-11': '2026-11-10',
+            '2026-09-12': '2026-12-09',
+        }
+        master_db['DATE'] = master_db['DATE'].replace(corrections)
+        master_db['DATE'] = pd.to_datetime(master_db['DATE'], errors='coerce')
+        master_db = master_db.dropna(subset=['DATE']) # drop failed parses
+        
+        # Ensure duplicates from the mix-up are dropped before checking gaps
+        master_db = master_db.sort_values(by=['SYMBOL', 'DATE'])
+        master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
+        # ----------------------------------
+
         existing_dates = set(master_db['DATE'].dt.strftime('%Y-%m-%d'))
-        
         target_end_date = target_end_date_obj.replace(hour=0, minute=0, second=0, microsecond=0)
         
-        # Aggressively scan the last 30 days for any missing weekdays
         lookback_start = target_end_date - timedelta(days=30)
         current_check = lookback_start
         
@@ -85,14 +87,11 @@ def backfill_missing_delivery_data(session, target_end_date_obj):
         while current_check < target_end_date:
             date_str = current_check.strftime('%Y-%m-%d')
             
-            # If it's a weekday and it's NOT in our database
             if current_check.weekday() < 5 and date_str not in existing_dates:
                 missing_detected = True
-                
                 d_date = current_check.strftime('%d%m%Y')
                 d_url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{d_date}.csv"
                 
-                # Ping to see if it was a valid trading day (not a holiday)
                 ping = session.head(d_url, headers=get_nse_headers(), timeout=10)
                 if ping.status_code == 200:
                     print(f"  + Fetching missing delivery file for {date_str}...")
@@ -103,7 +102,6 @@ def backfill_missing_delivery_data(session, target_end_date_obj):
                     series_col = get_col(deliv_df, ['SERIES'])
                     if series_col:
                         deliv_eq = deliv_df[deliv_df[series_col].str.strip() == 'EQ'].copy()
-                        
                         sym_col = get_col(deliv_eq, ['SYMBOL'])
                         qty_col = get_col(deliv_eq, ['DELIV_QTY', 'DELIV_PER'])
                         
@@ -115,25 +113,23 @@ def backfill_missing_delivery_data(session, target_end_date_obj):
                     
             current_check += timedelta(days=1)
             
-        if missing_detected:
-            if new_data_frames:
-                master_db['DATE'] = master_db['DATE'].dt.strftime('%Y-%m-%d')
-                master_db = pd.concat([master_db] + new_data_frames, ignore_index=True)
-                
-                # Re-sort to guarantee moving averages are calculated perfectly in order
-                master_db = master_db.sort_values(by=['SYMBOL', 'DATE'])
-                master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
-                master_db.to_csv(DB_FILE, index=False)
-                print("✅ Database Internal Gap Fill Complete.")
-            else:
-                print("✅ Scanned for gaps. Missing weekdays were official NSE holidays.")
-        else:
-            print("✅ Database is fully continuous for the last 30 days. No gaps detected.")
+        # Re-save the database (either with gap fills, or just to save the sanitized dates)
+        master_db['DATE'] = master_db['DATE'].dt.strftime('%Y-%m-%d')
+        if new_data_frames:
+            master_db = pd.concat([master_db] + new_data_frames, ignore_index=True)
+            
+        master_db = master_db.sort_values(by=['SYMBOL', 'DATE'])
+        master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
+        master_db.to_csv(DB_FILE, index=False)
+        print("✅ Database Sanitization & Continuity Check Complete.")
             
     except Exception as e:
-        print(f"⚠️ Gap Fill Warning: {e}. Proceeding with existing DB.")
+        print(f"⚠️ Gap Fill/Sanitize Warning: {e}. Proceeding with existing DB.")
 
 
+# ---------------------------------------------------------
+# HOLIDAY-RESILIENT FETCHERS
+# ---------------------------------------------------------
 def fetch_valid_trading_day(target_date_obj, session, fetch_label="Data"):
     for _ in range(7):
         while target_date_obj.weekday() >= 5:
@@ -199,6 +195,9 @@ def get_latest_expiry_target(current_date):
         
     return datetime.combine(last_tuesday, datetime.min.time()).replace(tzinfo=ist)
 
+# ---------------------------------------------------------
+# DATA PROCESSING ENGINE
+# ---------------------------------------------------------
 def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None):
     series_col = get_col(deliv_file_df, ['SERIES'])
     deliv_eq = deliv_file_df[deliv_file_df[series_col].str.strip() == 'EQ'].copy()
@@ -240,11 +239,13 @@ def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None)
     stf_data['Agg_OI_Today'] = stf_data[oi_col]
     stf_data['Agg_OI_Yesterday'] = stf_data[oi_col] - stf_data[chng_oi_col]
     
+    # Target "Underlying Price" for spot vs spot momentum 
     near_month_idx = stf_data.groupby(fo_sym_col)['XpryDt_Parsed'].idxmin()
     near_month_df = stf_data.loc[near_month_idx].copy()
     near_month_df.rename(columns={fo_sym_col: 'SYMBOL', und_col: 'CLOSE'}, inplace=True)
     near_month_df['CLOSE'] = pd.to_numeric(near_month_df['CLOSE'], errors='coerce')
     
+    # Fallback safety: If F&O underlying is 0 or NaN, use Cash Market close
     cash_close_map = deliv_eq.set_index('SYMBOL')['CLOSE_CASH']
     near_month_df['CLOSE'] = near_month_df.apply(
         lambda row: cash_close_map.get(row['SYMBOL']) if pd.isna(row['CLOSE']) or row['CLOSE'] == 0 else row['CLOSE'], 
@@ -276,6 +277,9 @@ def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None)
     
     return day_merged, deliv_eq, date_to_drop
 
+# ---------------------------------------------------------
+# MAIN PIPELINE EXECUTION
+# ---------------------------------------------------------
 def run_daily_analysis():
     try:
         print(f"🚀 Starting Holiday-Resilient Automation...")
@@ -283,9 +287,9 @@ def run_daily_analysis():
         session = requests.Session()
         session.get('https://www.nseindia.com', headers=get_nse_headers(), timeout=10)
 
-        # 0. Backfill missing days in DB before running today's fetch
+        # 0. Sanitize and backfill missing days in DB before running today's fetch
         print("\n📡 Validating Database Continuity...")
-        backfill_missing_delivery_data(session, today_ist)
+        sanitize_and_backfill_database(session, today_ist)
 
         # --- 1. Fetch Today's Data ---
         print("\n📡 Fetching 'Today' Data...")
@@ -347,8 +351,7 @@ def run_daily_analysis():
         # --- 4. Database Updates & Deduplication ---
         if os.path.exists(DB_FILE):
             master_db = pd.read_csv(DB_FILE)
-            master_db['DATE'] = master_db['DATE'].apply(heal_date)
-            master_db['DATE'] = pd.to_datetime(master_db['DATE']).dt.strftime('%Y-%m-%d')
+            master_db['DATE'] = pd.to_datetime(master_db['DATE'], errors='coerce').dt.strftime('%Y-%m-%d')
         else:
             master_db = pd.DataFrame(columns=['SYMBOL', 'DELIV_QTY', 'DATE'])
             
