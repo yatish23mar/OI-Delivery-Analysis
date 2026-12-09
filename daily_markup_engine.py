@@ -38,6 +38,87 @@ def get_nse_headers():
         'Referer': 'https://www.nseindia.com/'
     }
 
+def get_col(df, possible_names):
+    cols = {c.upper().strip(): c for c in df.columns}
+    for name in possible_names:
+        if name.upper() in cols:
+            return cols[name.upper()]
+    return None
+
+def heal_date(val):
+    val_str = str(val).strip()
+    if len(val_str) == 10 and val_str.count('-') == 2:
+        y, m, d = val_str.split('-')
+        if len(y) == 4 and d in ['09', '10', '11']:
+            return f"{y}-{d}-{m}"
+    return val_str
+
+# ---------------------------------------------------------
+# DATABASE GAP FILLER
+# ---------------------------------------------------------
+def backfill_missing_delivery_data(session, target_end_date_obj):
+    """
+    Reads the master database, finds the last recorded date, and backfills 
+    any missing trading days up to target_end_date_obj.
+    """
+    try:
+        master_db = pd.read_csv(DB_FILE)
+        master_db['DATE'] = master_db['DATE'].apply(heal_date)
+        master_db['DATE'] = pd.to_datetime(master_db['DATE'])
+        
+        last_recorded_date = master_db['DATE'].max().replace(tzinfo=ist)
+        target_end_date = target_end_date_obj.replace(hour=0, minute=0, second=0, microsecond=0)
+        
+        current_fill_date = last_recorded_date + timedelta(days=1)
+        new_data_frames = []
+        
+        if current_fill_date < target_end_date:
+            print(f"🔄 Database Gap Detected: Backfilling from {current_fill_date.strftime('%Y-%m-%d')} to {(target_end_date - timedelta(days=1)).strftime('%Y-%m-%d')}...")
+            
+            while current_fill_date < target_end_date:
+                # Skip weekends
+                if current_fill_date.weekday() >= 5:
+                    current_fill_date += timedelta(days=1)
+                    continue
+                    
+                d_date = current_fill_date.strftime('%d%m%Y')
+                d_url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{d_date}.csv"
+                
+                ping = session.head(d_url, headers=get_nse_headers(), timeout=10)
+                if ping.status_code == 200:
+                    print(f"  + Fetching missing delivery file for {current_fill_date.strftime('%Y-%m-%d')}")
+                    res = session.get(d_url, headers=get_nse_headers(), timeout=15)
+                    deliv_df = pd.read_csv(BytesIO(res.content))
+                    deliv_df.columns = deliv_df.columns.str.strip()
+                    
+                    series_col = get_col(deliv_df, ['SERIES'])
+                    deliv_eq = deliv_df[deliv_df[series_col].str.strip() == 'EQ'].copy()
+                    
+                    sym_col = get_col(deliv_eq, ['SYMBOL'])
+                    qty_col = get_col(deliv_eq, ['DELIV_QTY', 'DELIV_PER'])
+                    
+                    extracted_df = deliv_eq[[sym_col, qty_col]].rename(columns={sym_col: 'SYMBOL', qty_col: 'DELIV_QTY'})
+                    extracted_df['DELIV_QTY'] = pd.to_numeric(extracted_df['DELIV_QTY'], errors='coerce')
+                    extracted_df['DATE'] = current_fill_date.strftime('%Y-%m-%d')
+                    
+                    new_data_frames.append(extracted_df)
+                
+                current_fill_date += timedelta(days=1)
+                
+            if new_data_frames:
+                # Format original DB back to string for consistency before concat
+                master_db['DATE'] = master_db['DATE'].dt.strftime('%Y-%m-%d')
+                master_db = pd.concat([master_db] + new_data_frames, ignore_index=True)
+                master_db = master_db.drop_duplicates(subset=['SYMBOL', 'DATE'], keep='last')
+                master_db.to_csv(DB_FILE, index=False)
+                print("✅ Database Backfill Complete.")
+            else:
+                print("✅ No valid trading days found in the gap (Likely holidays).")
+                
+    except Exception as e:
+        print(f"⚠️ Gap Fill Warning: {e}. Proceeding with existing DB.")
+
+
 def fetch_valid_trading_day(target_date_obj, session, fetch_label="Data"):
     for _ in range(7):
         while target_date_obj.weekday() >= 5:
@@ -103,13 +184,6 @@ def get_latest_expiry_target(current_date):
         
     return datetime.combine(last_tuesday, datetime.min.time()).replace(tzinfo=ist)
 
-def get_col(df, possible_names):
-    cols = {c.upper().strip(): c for c in df.columns}
-    for name in possible_names:
-        if name.upper() in cols:
-            return cols[name.upper()]
-    return None
-
 def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None):
     series_col = get_col(deliv_file_df, ['SERIES'])
     deliv_eq = deliv_file_df[deliv_file_df[series_col].str.strip() == 'EQ'].copy()
@@ -151,15 +225,11 @@ def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None)
     stf_data['Agg_OI_Today'] = stf_data[oi_col]
     stf_data['Agg_OI_Yesterday'] = stf_data[oi_col] - stf_data[chng_oi_col]
     
-    # -------------------------------------------------------------
-    # EXTRACT UNDERLYING PRICE DIRECTLY FROM F&O BHAVCOPY
-    # -------------------------------------------------------------
     near_month_idx = stf_data.groupby(fo_sym_col)['XpryDt_Parsed'].idxmin()
     near_month_df = stf_data.loc[near_month_idx].copy()
     near_month_df.rename(columns={fo_sym_col: 'SYMBOL', und_col: 'CLOSE'}, inplace=True)
     near_month_df['CLOSE'] = pd.to_numeric(near_month_df['CLOSE'], errors='coerce')
     
-    # Safety Check: If F&O file leaves underlying price blank or 0, fallback to Cash Market Close
     cash_close_map = deliv_eq.set_index('SYMBOL')['CLOSE_CASH']
     near_month_df['CLOSE'] = near_month_df.apply(
         lambda row: cash_close_map.get(row['SYMBOL']) if pd.isna(row['CLOSE']) or row['CLOSE'] == 0 else row['CLOSE'], 
@@ -183,7 +253,6 @@ def process_day_data(fo_df, deliv_file_df, file_date_obj, drop_expiry_date=None)
     oi_agg = oi_calc_df.groupby(fo_sym_col)[['Agg_OI_Yesterday', 'Agg_OI_Today']].sum().reset_index()
     oi_agg.rename(columns={fo_sym_col: 'SYMBOL'}, inplace=True)
 
-    # Pull PREV_CLOSE from Cash Market because F&O file only has previous futures close
     day_merged = pd.merge(near_month_df[['SYMBOL', 'CLOSE']], deliv_eq[['SYMBOL', 'PREV_CLOSE_CASH']], on='SYMBOL', how='left')
     day_merged.rename(columns={'PREV_CLOSE_CASH': 'PREV_CLOSE'}, inplace=True)
     
@@ -198,6 +267,10 @@ def run_daily_analysis():
         
         session = requests.Session()
         session.get('https://www.nseindia.com', headers=get_nse_headers(), timeout=10)
+
+        # 0. Backfill missing days in DB before running today's fetch
+        print("\n📡 Validating Database Continuity...")
+        backfill_missing_delivery_data(session, today_ist)
 
         # --- 1. Fetch Today's Data ---
         print("\n📡 Fetching 'Today' Data...")
@@ -229,14 +302,10 @@ def run_daily_analysis():
         fo_sym_col = get_col(fo_df_exp, ['TckrSymb', 'SYMBOL'])
         stf_exp = fo_df_exp[fo_df_exp[fo_inst_col] == 'STF'].copy()
         
-        # -------------------------------------------------------------
-        # EXTRACT UNDERLYING PRICE DIRECTLY FROM EXPIRY F&O BHAVCOPY
-        # -------------------------------------------------------------
         und_col_exp = get_col(stf_exp, ['UndrlygPric', 'UNDERLYING_VALUE'])
         price_exp_df = stf_exp.drop_duplicates(subset=[fo_sym_col])[[fo_sym_col, und_col_exp]].copy()
         price_exp_df.rename(columns={fo_sym_col: 'SYMBOL', und_col_exp: 'Close_On_Expiry'}, inplace=True)
         
-        # Safety Check: Fallback to Cash Market Close if underlying is missing in Expiry F&O file
         series_col_exp = get_col(deliv_df_exp, ['SERIES'])
         deliv_eq_exp = deliv_df_exp[deliv_df_exp[series_col_exp].str.strip() == 'EQ']
         sym_col_cash_exp = get_col(deliv_eq_exp, ['SYMBOL'])
@@ -262,15 +331,6 @@ def run_daily_analysis():
 
         # --- 4. Database Updates & Deduplication ---
         master_db = pd.read_csv(DB_FILE)
-        
-        def heal_date(val):
-            val_str = str(val).strip()
-            if len(val_str) == 10 and val_str.count('-') == 2:
-                y, m, d = val_str.split('-')
-                if len(y) == 4 and d in ['09', '10', '11']:
-                    return f"{y}-{d}-{m}"
-            return val_str
-            
         master_db['DATE'] = master_db['DATE'].apply(heal_date)
         master_db['DATE'] = pd.to_datetime(master_db['DATE']).dt.strftime('%Y-%m-%d')
         
