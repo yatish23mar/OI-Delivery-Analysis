@@ -6,7 +6,7 @@ on:
     - cron: '15 13 * * 1-5'
   workflow_dispatch: # Allows you to trigger it manually
 
-# THIS IS THE FIX: Granting the bot permission to save the database
+# Granting the bot permission to save the database
 permissions:
   contents: write
 
@@ -15,33 +15,35 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.10'
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
 
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install pandas numpy requests openpyxl pytz
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy requests openpyxl pytz
 
-    - name: Run Daily Analysis Script
-      run: python daily_markup_engine.py
+      - name: Run Database Fix and Daily Analysis
+        run: |
+          python fix_db.py
+          python daily_markup_engine.py
 
-    - name: Commit and Push Updated Master Database
-      run: |
-        git config --global user.name 'GitHub Actions Automation'
-        git config --global user.email 'actions@github.com'
-        git add master_delivery_qty_database.csv
-        git commit -m "Auto-update master delivery database" || echo "No changes to commit"
-        git push
+      - name: Commit and Push Updated Master Database
+        run: |
+          git config --global user.name 'GitHub Actions Automation'
+          git config --global user.email 'actions@github.com'
+          git add master_delivery_qty_database.csv
+          git commit -m "Auto-update master delivery database" || echo "No changes to commit"
+          git push
 
-    - name: Upload Excel Report Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: Daily-FO-Report
-        path: "*.xlsx"
-        retention-days: 5
+      - name: Upload Excel Report Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Daily-FO-Report
+          path: "*.xlsx"
+          retention-days: 5
